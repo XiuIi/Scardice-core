@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -226,11 +227,37 @@ func checkSecurity(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
 	}
-	isPublicService := strings.HasPrefix(myDice.Parent.ServeAddress, "0.0.0.0") || myDice.Parent.ServeAddress == ":3211"
+	isPublicService := isPublicServeAddress(myDice.Parent.ServeAddress)
 	isEmptyPassword := myDice.Parent.UIPasswordHash == ""
 	return c.JSON(200, map[string]bool{
 		"isOk": !isEmptyPassword || !isPublicService,
 	})
+}
+
+// isPublicServeAddress 判断 UI 监听地址是否暴露在回环网卡之外。
+// 空地址按本机默认处理；无法解析或无法确认的主机名按暴露处理，避免漏报。
+func isPublicServeAddress(address string) bool {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return true
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		// ":3211" 等价于监听全部网卡。
+		return true
+	}
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return true
+	}
+	return !ip.IsLoopback()
 }
 
 func doSignIn(c echo.Context) error {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 	"unsafe"
@@ -248,7 +249,11 @@ func httpServe(e *echo.Echo, dm *dice.DiceManager, hideUI bool) {
 			ret := win.MessageBox(0, s2, s1, win.MB_YESNO|win.MB_ICONWARNING|win.MB_DEFBUTTON2)
 			if ret == win.IDYES {
 				newPort := 3000 + rand.Int()%4000
-				dm.ServeAddress = fmt.Sprintf("0.0.0.0:%d", newPort)
+				host, _, errHostPort := net.SplitHostPort(dm.ServeAddress)
+				if errHostPort != nil {
+					host = "127.0.0.1"
+				}
+				dm.ServeAddress = net.JoinHostPort(host, strconv.Itoa(newPort))
 				continue
 			} else {
 				log.Errorf("端口已被占用，即将自动退出: %s", dm.ServeAddress)

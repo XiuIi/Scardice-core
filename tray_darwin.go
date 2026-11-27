@@ -123,7 +123,7 @@ func httpServe(e *echo.Echo, dm *dice.DiceManager, hideUI bool) {
 		setTrayPort(portStr)
 	}
 
-	ln, err := net.Listen("tcp", ":"+portStr)
+	ln, err := net.Listen("tcp", dm.ServeAddress)
 	if err != nil {
 		log.Errorf("端口已被占用，即将自动退出: %s", dm.ServeAddress)
 		exitAfterUIStartupFailure()

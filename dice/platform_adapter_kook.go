@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +44,42 @@ func (c *ConsoleWriterShutUp) WriteEntry(_ *kooklog.Entry) (int, error) { return
 // 15s Dial + 6s hello 超时，但会话锁/建连锁被后台重连占用时，适配器层
 // 仍可能长时间卡住；超时后强制丢弃会话，下次启用会新建连接。
 const kookOpTimeout = 30 * time.Second
+
+// 网络闪断看门狗参数。SDK 心跳约 30 秒一次，19 秒级别的网卡闪断可能整个
+// 落在两次心跳之间；用更短的 TCP 探测捕捉「网卡断→恢复」的窗口。
+var (
+	// kookLinkProbeInterval 是两次网络探测的间隔。必须小于希望捕捉的
+	// 最短闪断时长，15 秒可以覆盖这次 19 秒的闪断。
+	kookLinkProbeInterval = 15 * time.Second
+	// kookLinkConfirmDelay 是首次探测失败后的复查间隔，过滤单次抖动。
+	kookLinkConfirmDelay = 2 * time.Second
+	// kookLinkMinDownDuration 过滤一次探测抖动造成的瞬断。
+	kookLinkMinDownDuration = 5 * time.Second
+	// kookLinkReconnectCooldown 限制连续闪断时的完整重连频率。
+	kookLinkReconnectCooldown = 2 * time.Minute
+	// kookLinkProbeDial 可在测试中替换。
+	kookLinkProbeDial = func(addr string, timeout time.Duration) error {
+		conn, err := net.DialTimeout("tcp", addr, timeout)
+		if err != nil {
+			return err
+		}
+		_ = conn.Close()
+		return nil
+	}
+	// kookLinkWatchdogForce 可在测试中替换，避免单元测试真的触发重登。
+	// 生产环境保持 nil；循环里为 nil 时直接调用 forceFullKookReconnect。
+	// 不能在这里初始化成闭包：闭包 -> forceFullKookReconnect -> ... ->
+	// kookLinkWatchdogLoop -> 本变量，会形成包级初始化循环。
+	kookLinkWatchdogForce func(pa *PlatformAdapterKook, reason string)
+)
+
+const (
+	// kookLinkProbeTimeout 是单次 TCP 探测超时。
+	kookLinkProbeTimeout = 3 * time.Second
+	// kookLinkProbeAddress 与 KOOK WebSocket 网关地址一致。当前运行环境的
+	// no_proxy 已覆盖 .kaiheila.cn，TCP 探测和 WS 都走直连。
+	kookLinkProbeAddress = "nws.kaiheila.cn:443"
+)
 
 // kookZapWriter 把 KOOK SDK 的 error 日志转发到余烬日志。SDK 原先被
 // ConsoleWriterShutUp 完全静默，连接失败时日志里只剩「正在启用」。
@@ -207,6 +245,17 @@ type PlatformAdapterKook struct {
 	kookRetryMu      sync.Mutex
 	kookRetryCancel  chan struct{}
 	kookRetryAttempt int
+
+	// kookLinkWatchdog* 保护网络闪断看门狗。SDK 的心跳周期是 30s±5s，
+	// 短于心跳周期的网卡闪断可能整个藏在两次心跳之间；恢复后必须主动
+	// 完整重连，否则会留下「心跳正常但事件不来」的半死会话。
+	kookLinkWatchdogMu     sync.Mutex
+	kookLinkWatchdogCancel chan struct{}
+	// kookLastConnectedUnix 记录当前会话建立时间，用于判断闪断是否发生在
+	// 当前会话建立之后。0 表示未知，看门狗不主动干预。
+	kookLastConnectedUnix atomic.Int64
+	// kookFullReconnectMu 防止看门狗和手动重登并发执行完整重连。
+	kookFullReconnectMu sync.Mutex
 }
 
 // getSession 返回当前会话快照。会话可能在发送/重连过程中被启用、禁用或替换，
@@ -233,7 +282,9 @@ func (pa *PlatformAdapterKook) closeKookSessionAsync(session *kook.Session) {
 func (pa *PlatformAdapterKook) forceDropKookSession() {
 	session := pa.getSession()
 	if session != nil {
-		pa.clearSessionIf(session)
+		if pa.clearSessionIf(session) {
+			pa.stopKookLinkWatchdog()
+		}
 		pa.closeKookSessionAsync(session)
 	}
 	// 用户在超时前已经点过禁用：不要复活端点，也不要启动自动重连。
@@ -360,6 +411,147 @@ func (pa *PlatformAdapterKook) runKookOpWithTimeout(name string, op func()) bool
 		log.Errorf("KOOK %s操作超时（%v），丢弃当前会话，可重新启用", name, kookOpTimeout)
 		pa.forceDropKookSession()
 		return false
+	}
+}
+
+// markKookConnected 记录当前会话建立时间，供网络闪断看门狗判断。
+func (pa *PlatformAdapterKook) markKookConnected() {
+	pa.kookLastConnectedUnix.Store(time.Now().UnixNano())
+}
+
+// startKookLinkWatchdog 启动网络闪断看门狗；已有循环时不重复启动。
+func (pa *PlatformAdapterKook) startKookLinkWatchdog() {
+	// 先取端点状态，避免持有 watchdog 锁时再拿 sessionMu，与禁用路径
+	// 形成反向锁序。
+	if enabled, _, _, _ := pa.endpointSnapshot(); !enabled {
+		return
+	}
+	pa.kookLinkWatchdogMu.Lock()
+	if pa.kookLinkWatchdogCancel != nil {
+		pa.kookLinkWatchdogMu.Unlock()
+		return
+	}
+	cancel := make(chan struct{})
+	pa.kookLinkWatchdogCancel = cancel
+	pa.kookLinkWatchdogMu.Unlock()
+
+	zap.S().Named(logger.LogKeyAdapter).Infof("KOOK 网络闪断看门狗已启动（探测间隔 %v）", kookLinkProbeInterval)
+	go pa.kookLinkWatchdogLoop(cancel)
+}
+
+// stopKookLinkWatchdog 停止网络闪断看门狗。
+func (pa *PlatformAdapterKook) stopKookLinkWatchdog() {
+	pa.kookLinkWatchdogMu.Lock()
+	defer pa.kookLinkWatchdogMu.Unlock()
+	if pa.kookLinkWatchdogCancel != nil {
+		close(pa.kookLinkWatchdogCancel)
+		pa.kookLinkWatchdogCancel = nil
+	}
+}
+
+// kookLinkWatchdogLoop 周期探测网络；只在「断过、又恢复、且当前会话早于
+// 断网」时强制完整重连。SDK 在断网期间自己重连成功时，会话时间会晚于
+// 断网时间，这里会跳过，避免重复断开。
+func (pa *PlatformAdapterKook) kookLinkWatchdogLoop(cancel chan struct{}) {
+	log := zap.S().Named(logger.LogKeyAdapter)
+	ticker := time.NewTicker(kookLinkProbeInterval)
+	defer ticker.Stop()
+
+	down := false
+	var downAt time.Time
+	var lastForcedAt time.Time
+	for {
+		select {
+		case <-cancel:
+			return
+		case <-ticker.C:
+		}
+		if enabled, _, _, _ := pa.endpointSnapshot(); !enabled {
+			down = false
+			continue
+		}
+		if err := kookLinkProbeDial(kookLinkProbeAddress, kookLinkProbeTimeout); err != nil {
+			if !down {
+				// 首次失败不立即判定断网：2 秒后复查一次，过滤 DNS 抖动
+				// 或单次握手失败，避免一次探测失败就断开正常会话。
+				firstFailAt := time.Now()
+				timer := time.NewTimer(kookLinkConfirmDelay)
+				select {
+				case <-timer.C:
+				case <-cancel:
+					timer.Stop()
+					return
+				}
+				if retryErr := kookLinkProbeDial(kookLinkProbeAddress, kookLinkProbeTimeout); retryErr != nil {
+					down = true
+					downAt = firstFailAt
+					log.Warnf("KOOK 网络探测连续失败，等待恢复后检查会话: %v", retryErr)
+				} else {
+					log.Infof("KOOK 网络探测瞬时失败，复查已恢复: %v", err)
+				}
+			}
+			continue
+		}
+		if !down {
+			continue
+		}
+		down = false
+		now := time.Now()
+		if !lastForcedAt.IsZero() && now.Sub(lastForcedAt) < kookLinkReconnectCooldown {
+			// 连续闪断时限制完整重连频率，避免断网抖动导致反复重登。
+			continue
+		}
+		enabled, state, _, _ := pa.endpointSnapshot()
+		lastNs := pa.kookLastConnectedUnix.Load()
+		var lastConnected time.Time
+		if lastNs > 0 {
+			lastConnected = time.Unix(0, lastNs)
+		}
+		if !kookLinkWatchdogShouldForce(enabled, state, lastConnected, downAt, now) {
+			continue
+		}
+		lastForcedAt = now
+		log.Warnf("KOOK 网络已恢复，当前会话早于断网，触发完整重连")
+		if kookLinkWatchdogForce != nil {
+			kookLinkWatchdogForce(pa, "网络闪断恢复")
+		} else {
+			pa.forceFullKookReconnect("网络闪断恢复")
+		}
+	}
+}
+
+// kookLinkWatchdogShouldForce 判断是否需要在网络恢复后完整重连。
+func kookLinkWatchdogShouldForce(enabled bool, state EndpointState, lastConnected, downAt, now time.Time) bool {
+	if !enabled || state != StateConnected {
+		return false
+	}
+	if now.Sub(downAt) < kookLinkMinDownDuration {
+		return false
+	}
+	if lastConnected.IsZero() {
+		// 没有会话时间记录时不主动干预，避免把刚建好的连接误断开。
+		return false
+	}
+	return lastConnected.Before(downAt)
+}
+
+// forceFullKookReconnect 执行一次完整重连：DoRelogin 会清理 resume 快照并
+// 新建 Session，而不是 resume 回可能已经失效的旧会话。
+func (pa *PlatformAdapterKook) forceFullKookReconnect(reason string) {
+	log := zap.S().Named(logger.LogKeyAdapter)
+	if !pa.kookFullReconnectMu.TryLock() {
+		log.Warnf("KOOK 完整重连已在进行，跳过本次触发: %s", reason)
+		return
+	}
+	defer pa.kookFullReconnectMu.Unlock()
+
+	log.Warnf("KOOK 开始完整重连: %s", reason)
+	if pa.DoRelogin() {
+		return
+	}
+	if enabled, _, _, _ := pa.endpointSnapshot(); enabled && !pa.hasActiveKookSession() {
+		log.Warnf("KOOK 完整重连未完成，转后台自动重连: %s", reason)
+		pa.startKookAutoReconnect(reason)
 	}
 }
 
@@ -854,6 +1046,7 @@ func (pa *PlatformAdapterKook) handleKookFatal(session *kook.Session, err error)
 	pa.saveState()
 	pa.closeKookSessionAsync(session)
 	pa.clearKookResumeState()
+	pa.stopKookLinkWatchdog()
 }
 
 // recoverKookEvent 隔离事件处理中的 panic，避免 SDK 回调协程把整个进程带崩。
@@ -1236,8 +1429,10 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 	})
 	s.SetReconnectHandler(func() {
 		if pa.setSessionStateIfCurrent(s, true, StateConnected) {
+			pa.markKookConnected()
 			pa.saveKookResumeState(s)
 			pa.saveState()
+			pa.startKookLinkWatchdog()
 		}
 	})
 	// 断线进入后台重连时立即把端点从“已连接”回置为“连接中”，
@@ -1265,6 +1460,7 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 			// clearSessionAndSetState 已把 IntentSession 置空；此时删除
 			// 快照才不会被“仍有当前会话”的守卫拦成 no-op。
 			pa.clearKookResumeState()
+			pa.stopKookLinkWatchdog()
 			pa.saveState()
 			_ = s.Close()
 			return 1
@@ -1301,6 +1497,7 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 				return 0
 			}
 			pa.clearKookResumeState()
+			pa.stopKookLinkWatchdog()
 			pa.saveState()
 			_ = s.Close()
 			return 1
@@ -1315,7 +1512,10 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 		pa.setSessionStateIfCurrent(s, true, StateConnecting)
 		if s.IsOpen() {
 			// 后台 resume 可能在 Open 返回错误后已经成功，避免把状态降回连接中。
-			pa.setSessionStateIfCurrent(s, true, StateConnected)
+			if pa.setSessionStateIfCurrent(s, true, StateConnected) {
+				pa.markKookConnected()
+				pa.startKookLinkWatchdog()
+			}
 		}
 		pa.saveKookResumeState(s)
 		s.ReconnectAsync()
@@ -1331,7 +1531,9 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 	go pa.updateGameStatus()
 	_, _, selfID, selfName := pa.endpointSnapshot()
 	log.Infof("KOOK 连接成功，账号<%s>(%s)", selfName, selfID)
+	pa.markKookConnected()
 	pa.stopKookAutoReconnect()
+	pa.startKookLinkWatchdog()
 	pa.saveState()
 	return 0
 }
@@ -1425,6 +1627,7 @@ func (pa *PlatformAdapterKook) setEnableInternal(enable bool) {
 				log.Errorf("与KOOK服务进行连接时出错:%s", err)
 				if pa.clearSessionAndSetState(session, false, StateConnectionFailed) {
 					pa.clearKookResumeState()
+					pa.stopKookLinkWatchdog()
 					pa.saveState()
 				}
 				pa.closeKookSessionAsync(session)
@@ -1437,7 +1640,10 @@ func (pa *PlatformAdapterKook) setEnableInternal(enable bool) {
 			}
 			pa.setSessionStateIfCurrent(session, true, StateConnecting)
 			if session.IsOpen() {
-				pa.setSessionStateIfCurrent(session, true, StateConnected)
+				if pa.setSessionStateIfCurrent(session, true, StateConnected) {
+					pa.markKookConnected()
+					pa.startKookLinkWatchdog()
+				}
 			}
 			pa.saveKookResumeState(session)
 			session.ReconnectAsync()
@@ -1451,9 +1657,12 @@ func (pa *PlatformAdapterKook) setEnableInternal(enable bool) {
 		pa.updateGameStatus()
 		_, _, selfID, selfName := pa.endpointSnapshot()
 		log.Infof("KOOK 连接成功，账号<%s>(%s)", selfName, selfID)
+		pa.markKookConnected()
 		pa.stopKookAutoReconnect()
+		pa.startKookLinkWatchdog()
 	} else {
 		pa.stopKookAutoReconnect()
+		pa.stopKookLinkWatchdog()
 		session := pa.getSession()
 		if session == nil {
 			if pa.setEndpointStateIfIdle(false, StateDisconnected) {

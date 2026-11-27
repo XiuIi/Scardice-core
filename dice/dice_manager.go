@@ -430,7 +430,8 @@ func (dm *DiceManager) ResetBackupClean() {
 
 func (dm *DiceManager) TryCreateDefault() {
 	if dm.ServeAddress == "" {
-		dm.ServeAddress = "0.0.0.0:3211"
+		// 默认只监听本机；需要局域网/公网访问时由用户显式使用 --address 指定。
+		dm.ServeAddress = "127.0.0.1:3211"
 	}
 
 	dm.diceLock.Lock()

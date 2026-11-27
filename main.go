@@ -289,7 +289,7 @@ func main() {
 		ServiceUser            string `description:"用于启动服务的用户"                                                       long:"service-user"`
 		ServiceName            string `description:"自定义服务名，默认为Scardice"                                              long:"service-name"`
 		MultiInstanceOnWindows bool   `description:"允许在Windows上运行多个余烬"                                               long:"multi-instance"   short:"m"`
-		Address                string `description:"将UI的http服务地址改为此值，例: 0.0.0.0:3211"                                long:"address"`
+		Address                string `description:"将UI的http服务地址改为此值，默认 127.0.0.1:3211，例: 0.0.0.0:3211（允许外部访问）"                                long:"address"`
 		DoUpdateWin            bool   `description:"windows自动升级用，不要在任何情况下主动调用"                                       long:"do-update-win"`
 		DoUpdateOthers         bool   `description:"linux/mac自动升级用，不要在任何情况下主动调用"                                     long:"do-update-others"`
 		Delay                  int64  `long:"delay"`
