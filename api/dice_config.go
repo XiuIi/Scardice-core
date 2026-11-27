@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
+	"github.com/robfig/cron/v3"
 	"golang.org/x/time/rate"
 
 	"Scardice-core/dice"
@@ -374,6 +375,22 @@ func DiceConfigSet(c echo.Context) error {
 	}
 	if aliveNoticeMod {
 		myDice.ApplyAliveNotice()
+	}
+
+	// 先校验间隔，避免后面的阈值/冷却时间已经被写入内存后才因非法值返回。
+	if val, ok := jsonMap["diskSpaceNoticeInterval"]; ok {
+		if v, ok := val.(string); ok {
+			interval := strings.TrimSpace(v)
+			if interval == "" {
+				interval = dice.DefaultConfig.DiskSpaceNoticeInterval
+			}
+			if _, err := cron.ParseStandard(interval); err != nil {
+				return c.JSON(http.StatusBadRequest, Response{
+					"result": false,
+					"err":    "检查间隔不是合法的 cron 表达式: " + interval + "（示例：@every 10m 或 */5 * * * *）",
+				})
+			}
+		}
 	}
 
 	diskSpaceNoticeMod := false

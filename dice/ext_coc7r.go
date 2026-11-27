@@ -499,11 +499,8 @@ func cmdScCoc7R(ctx *MsgContext, msg *Message, cmdArgs *CmdArgs) CmdExecuteResul
 	// 单次损失达标 → INT 检定决定是否 Shock
 	shocked := false
 	if loss >= shockThreshold {
-		intRoll, intDetail := c7rRollD100WithDice(mctx, 0, 0)
+		intRoll, _ := c7rRollD100WithDice(mctx, 0, 0)
 		intSuccess := intRoll <= intel
-		if intDetail != "" {
-			intDetail = "（" + intDetail + "）"
-		}
 		if intSuccess {
 			shocked = true
 			rounds := c7rRollDie(mctx, 10)

@@ -942,10 +942,15 @@ func ImConnectionsAddReverseWs(c echo.Context) error {
 		if checkUidExists(c, uid) {
 			return nil
 		}
+		reverseAddr := strings.TrimSpace(v.ReverseAddr)
+		if reverseAddr == "" {
+			// 默认只监听本机；需要局域网/公网访问时由用户显式填写地址。
+			reverseAddr = "127.0.0.1:4001"
+		}
 		conn := dice.NewOnebotConnItem(dice.AddOnebotEcho{
 			Token:         "", // TODO：反向怎么可怜巴巴的，连个Token都没有吗
 			ConnectURL:    "",
-			ReverseURL:    v.ReverseAddr,
+			ReverseURL:    reverseAddr,
 			ReverseSuffix: "/ws",
 			Mode:          "server",
 		})

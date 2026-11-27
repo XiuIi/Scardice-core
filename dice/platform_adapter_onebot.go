@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -70,6 +71,11 @@ type PlatformAdapterOnebot struct {
 	// 连接建立互斥锁，确保同时只有一个连接建立过程
 	connectionMutex sync.Mutex
 	isConnecting    bool // 是否正在建立连接
+
+	// 反向 WS 可能先后接入多个会话；只有当前会话断开才把端点置回等待，
+	// 避免旧会话的 disconnect 误伤新连接。
+	reverseSessionMu       sync.Mutex
+	activeReverseSessionID string
 
 	echoServer *echo.Echo
 
@@ -755,6 +761,11 @@ func (p *PlatformAdapterOnebot) onConnected(kws *socketio.WebsocketWrapper) {
 	p.logger.Infof("OneBot 连接成功，账号<%s>(%d)", info.NickName, info.UserId)
 	p.EndPoint.UserID = fmt.Sprintf("QQ:%d", info.UserId)
 	p.EndPoint.Nickname = info.NickName
+	if p.isServer() {
+		p.reverseSessionMu.Lock()
+		p.activeReverseSessionID = kws.GetUUID()
+		p.reverseSessionMu.Unlock()
+	}
 	_ = p.sm.Event(context.Background(), "connect_ok")
 	if p.EndPoint != nil && p.EndPoint.Session != nil {
 		p.EndPoint.Session.Parent.scheduleLogGapReconcile(3 * time.Second)
@@ -799,9 +810,22 @@ func (p *PlatformAdapterOnebot) initializeCommonResources() {
 			p.onConnected(payload.Kws)
 		})
 		p.websocketManager.On(socketio.EventDisconnect, func(payload *socketio.EventPayload) {
-			if p.isServer() {
-				p.logger.Infof("[反向WS] 连接断开，会话ID: %s", payload.SocketUUID)
+			if !p.isServer() {
+				return
 			}
+			p.logger.Infof("[反向WS] 连接断开，会话ID: %s", payload.SocketUUID)
+
+			p.reverseSessionMu.Lock()
+			isActive := p.activeReverseSessionID == payload.SocketUUID
+			if isActive {
+				p.activeReverseSessionID = ""
+			}
+			p.reverseSessionMu.Unlock()
+			if !isActive || !p.desiredEnabled || p.isShuttingDown || p.sm == nil {
+				return
+			}
+			// 监听器仍在，等协议端重新接入；先把端点从“已连接”回置为“连接中”。
+			_ = p.sm.Event(context.Background(), "reverse_peer_lost")
 		})
 		p.websocketManager.On(OnebotReceiveMessage, func(payload *socketio.EventPayload) {
 			var echoer emitter.Response[sonic.NoCopyRawMessage]
@@ -931,20 +955,49 @@ func (p *PlatformAdapterOnebot) scheduleLoginInfoRetry() {
 	go retryFn()
 }
 
-// setupServerConnection 设置服务器连接
+// setupServerConnection 设置服务器连接。
+// 端口绑定同步完成：绑定失败直接返回错误，由上层进入退避重试；
+// 绑定成功后仅把 Serve 放到后台，避免阻塞连接状态机。
 func (p *PlatformAdapterOnebot) setupServerConnection() error {
-	p.echoServer = echo.New()
-	p.echoServer.HideBanner = true
-	p.echoServer.Use(middleware.Recover())
+	srv := echo.New()
+	srv.HideBanner = true
+	srv.Use(middleware.Recover())
 	wsHandler := p.websocketManager.New()
-	p.echoServer.GET(p.ReverseSuffix, echo.WrapHandler(wsHandler))
-	return p.echoServer.Start(p.ReverseUrl)
+	srv.GET(p.ReverseSuffix, echo.WrapHandler(wsHandler))
+
+	reverseAddr := strings.TrimSpace(p.ReverseUrl)
+	if reverseAddr == "" {
+		reverseAddr = "127.0.0.1:4001"
+		p.ReverseUrl = reverseAddr
+	}
+	listener, err := net.Listen("tcp", reverseAddr)
+	if err != nil {
+		return fmt.Errorf("反向WS监听 %s 失败: %w", reverseAddr, err)
+	}
+
+	p.echoServer = srv
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				p.logger.Errorf("服务器异常崩溃: %v", r)
+			}
+		}()
+		if err := srv.Server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			p.logger.Errorf("反向WS服务异常退出: %v", err)
+		}
+	}()
+	p.logger.Infof("反向WS服务已监听: %s%s", p.ReverseUrl, p.ReverseSuffix)
+	return nil
 }
 
 // cleanupResources 清理资源
 func (p *PlatformAdapterOnebot) cleanupResources() {
 	// 设置主动关闭标志
 	p.isShuttingDown = true
+
+	p.reverseSessionMu.Lock()
+	p.activeReverseSessionID = ""
+	p.reverseSessionMu.Unlock()
 
 	// 1. 首先关闭服务器，停止接收新的请求（避免在清理过程中崩溃）
 	if p.isServer() && p.echoServer != nil {
@@ -1051,23 +1104,9 @@ func (p *PlatformAdapterOnebot) startConnection() error {
 	case "client":
 		return p.setupClientConnection()
 	case "server":
-		// 服务器模式在 goroutine 中启动，避免阻塞
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					p.logger.Errorf("服务器异常崩溃: %v", r)
-				}
-			}()
-			if err := p.setupServerConnection(); err != nil {
-				if errors.Is(err, http.ErrServerClosed) {
-					p.logger.Infof("适配器关闭，服务器停止: %v", err)
-				} else {
-					p.logger.Errorf("启动服务器失败: %v", err)
-				}
-				_ = p.sm.Event(context.Background(), "connect_fail")
-			}
-		}()
-		return nil
+		// 同步完成端口绑定；监听失败必须返回错误，交给 FSM/退避重试，
+		// 不能异步吞掉后再记一次“重连成功”。
+		return p.setupServerConnection()
 	default:
 		return fmt.Errorf("未知的连接模式: %s", p.Mode)
 	}
@@ -1138,7 +1177,13 @@ func (p *PlatformAdapterOnebot) retryConnect() {
 		// 调用startConnection重新建立连接，确保遵循连接互斥锁机制
 		err := p.startConnection()
 		if err == nil {
-			p.logger.Infof("OneBot 重连成功")
+			if p.isServer() {
+				// 监听器已就绪；反向 WS 还没有协议端接入，进入等待状态。
+				_ = p.sm.Event(context.Background(), "listen_ok")
+				p.logger.Infof("OneBot 反向 WS 监听恢复成功: %s", p.ReverseUrl)
+			} else {
+				p.logger.Infof("OneBot 重连成功")
+			}
 			return
 		}
 
@@ -1179,15 +1224,20 @@ func (p *PlatformAdapterOnebot) ensureFSM() {
 			// 首次连接失败后，retryConnect 直接调用 startConnection 重连，不经过 enable，
 			// 重连成功时状态机仍停在 failed。不接受 failed 的话 connect_ok 会被拒：
 			// State 一直是「连接失败」，之后的 connection_lost 也被拒，断线不再重连。
-			{Name: "connect_ok", Src: []string{"connecting", "failed"}, Dst: "connected"},
+			{Name: "connect_ok", Src: []string{"connecting", "failed", "waiting"}, Dst: "connected"},
 			{Name: "connect_fail", Src: []string{"connecting"}, Dst: "failed"},
-			{Name: "disable", Src: []string{"connecting", "connected", "failed", "disconnected"}, Dst: "disconnected"},
+			// 反向 WS：监听器已就绪，等待协议端接入；监听失败则回 failed 重试。
+			{Name: "listen_ok", Src: []string{"connecting", "failed"}, Dst: "waiting"},
+			// 协议端断开但监听器仍在，回 waiting，避免 UI 停留在“已连接”。
+			{Name: "reverse_peer_lost", Src: []string{"connected"}, Dst: "waiting"},
+			{Name: "disable", Src: []string{"connecting", "connected", "failed", "waiting", "disconnected"}, Dst: "disconnected"},
 			{Name: "connection_lost", Src: []string{"connected"}, Dst: "connecting"},
 		},
 		loopfsm.Callbacks{
 			"enter_connecting":   p.cbEnterConnecting,
 			"enter_connected":    p.cbEnterConnected,
 			"enter_failed":       p.cbEnterFailed,
+			"enter_waiting":      p.cbEnterWaiting,
 			"enter_disconnected": p.cbEnterDisconnected,
 			"after_disable":      p.cbAfterDisable,
 		},
@@ -1201,12 +1251,23 @@ func (p *PlatformAdapterOnebot) cbEnterConnecting(_ context.Context, _ *loopfsm.
 	p.updateAndSave()
 	if err := p.startConnection(); err != nil {
 		_ = p.sm.Event(context.Background(), "connect_fail")
+		return
+	}
+	if p.isServer() {
+		// 反向 WS 监听器已就绪，但还没有协议端接入。
+		_ = p.sm.Event(context.Background(), "listen_ok")
 	}
 }
 
 func (p *PlatformAdapterOnebot) cbEnterConnected(_ context.Context, _ *loopfsm.Event) {
 	p.EndPoint.State = StateConnected
 	p.EndPoint.Enable = true
+	p.updateAndSave()
+}
+
+func (p *PlatformAdapterOnebot) cbEnterWaiting(_ context.Context, _ *loopfsm.Event) {
+	p.EndPoint.State = StateConnecting
+	p.EndPoint.Enable = p.desiredEnabled
 	p.updateAndSave()
 }
 
