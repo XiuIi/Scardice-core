@@ -354,7 +354,8 @@ func RegisterBuiltinExtDnd5e(self *Dice) {
 				} else {
 					// 生命值变为大于0，移除死亡豁免标记
 					deathSavingStable(ctx)
-					if newHp > curHpMax {
+					// 未设置 hpmax 时 curHpMax 为零值，不能把正 HP 钳制为 0
+					if maxExists && newHp > curHpMax {
 						// 限制不超过hpmax
 						return ds.NewIntVal(curHpMax)
 					}
