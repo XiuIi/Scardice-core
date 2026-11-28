@@ -2,7 +2,8 @@ package dice
 
 import (
 	"errors"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -33,7 +34,7 @@ func TestKookLinkWatchdogShouldForce(t *testing.T) {
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			got := kookLinkWatchdogShouldForce(tt.enabled, tt.state, tt.lastConnected, tt.downAt, now)
+			got := kookLinkWatchdogShouldForce(tt.enabled, tt.state, tt.lastConnected, tt.downAt, now, kookLinkMinDownDuration)
 			if got != tt.want {
 				t.Fatalf("shouldForce = %v, want %v", got, tt.want)
 			}
@@ -41,22 +42,25 @@ func TestKookLinkWatchdogShouldForce(t *testing.T) {
 	}
 }
 
-// 看门狗在「探测失败若干次后恢复」时触发一次完整重连；触发动作在测试中
+// 看门狗在「探测连续失败后恢复」时触发一次完整重连；触发动作在测试中
 // 被替换，不会真的重登。
 func TestKookLinkWatchdogForcesAfterRecovery(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	probeFailed := make(chan struct{}, 16)
 	forced := make(chan string, 4)
 	withKookLinkWatchdogTestVars(t,
 		10*time.Millisecond,
 		time.Millisecond,
 		time.Millisecond,
 		time.Minute,
+		time.Hour,
 		func(string, time.Duration) error {
-			// 先失败两次，模拟一次短闪断，之后恢复。
-			forcedMu.Lock()
-			forcedCalls++
-			n := forcedCalls
-			forcedMu.Unlock()
-			if n <= 2 {
+			if down.Load() {
+				select {
+				case probeFailed <- struct{}{}:
+				default:
+				}
 				return errors.New("network down")
 			}
 			return nil
@@ -80,10 +84,20 @@ func TestKookLinkWatchdogForcesAfterRecovery(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}()
 
+	// 等首次探测和 2 秒复查都失败（两个域名各一次），确认看门狗已判定断网。
+	for i := 0; i < 4; i++ {
+		select {
+		case <-probeFailed:
+		case <-time.After(time.Second):
+			t.Fatal("watchdog did not observe the outage")
+		}
+	}
+	down.Store(false)
+
 	select {
 	case reason := <-forced:
-		if reason == "" {
-			t.Fatal("empty reconnect reason")
+		if reason != "网络闪断恢复" {
+			t.Fatalf("reconnect reason = %q, want 网络闪断恢复", reason)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watchdog did not force a full reconnect after network recovery")
@@ -93,18 +107,22 @@ func TestKookLinkWatchdogForcesAfterRecovery(t *testing.T) {
 // 如果 SDK 在断网期间已经重连成功（会话时间晚于断网时间），看门狗不能
 // 再断开新连接。
 func TestKookLinkWatchdogKeepsSessionEstablishedAfterOutage(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	probeFailed := make(chan struct{}, 16)
 	forced := make(chan string, 1)
 	withKookLinkWatchdogTestVars(t,
 		10*time.Millisecond,
 		time.Millisecond,
 		time.Millisecond,
 		time.Minute,
+		time.Hour,
 		func(string, time.Duration) error {
-			forcedMu.Lock()
-			forcedCalls++
-			n := forcedCalls
-			forcedMu.Unlock()
-			if n <= 2 {
+			if down.Load() {
+				select {
+				case probeFailed <- struct{}{}:
+				default:
+				}
 				return errors.New("network down")
 			}
 			return nil
@@ -128,10 +146,132 @@ func TestKookLinkWatchdogKeepsSessionEstablishedAfterOutage(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}()
 
+	for i := 0; i < 4; i++ {
+		select {
+		case <-probeFailed:
+		case <-time.After(time.Second):
+			t.Fatal("watchdog did not observe the outage")
+		}
+	}
+	down.Store(false)
+
 	select {
 	case reason := <-forced:
 		t.Fatalf("watchdog should not reconnect a fresh session, got reason %q", reason)
 	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// 网络一直正常、但端点长时间停在「连接中」时，看门狗必须强制完整重登，
+// 覆盖 SDK resume 预算耗尽后不再重试的僵死状态。
+func TestKookLinkWatchdogForcesStalledConnecting(t *testing.T) {
+	forced := make(chan string, 4)
+	withKookLinkWatchdogTestVars(t,
+		10*time.Millisecond,
+		time.Millisecond,
+		time.Millisecond,
+		time.Hour,
+		30*time.Millisecond,
+		func(string, time.Duration) error { return nil },
+		func(_ *PlatformAdapterKook, reason string) {
+			select {
+			case forced <- reason:
+			default:
+			}
+		},
+	)
+
+	ep := &EndPointInfo{EndPointInfoBase: EndPointInfoBase{Enable: true, State: StateConnecting}}
+	pa := &PlatformAdapterKook{EndPoint: ep}
+
+	pa.startKookLinkWatchdog()
+	defer func() {
+		pa.stopKookLinkWatchdog()
+		time.Sleep(20 * time.Millisecond)
+	}()
+
+	select {
+	case reason := <-forced:
+		if reason != "连接中僵死" {
+			t.Fatalf("reconnect reason = %q, want 连接中僵死", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog did not force a reconnect for a stalled connecting endpoint")
+	}
+}
+
+// 网络还没恢复时，即使「连接中」已经超时也不能重登；恢复后再触发。
+func TestKookLinkWatchdogStalledConnectingWaitsForNetwork(t *testing.T) {
+	var down atomic.Bool
+	down.Store(true)
+	forced := make(chan string, 4)
+	withKookLinkWatchdogTestVars(t,
+		10*time.Millisecond,
+		time.Millisecond,
+		time.Millisecond,
+		time.Hour,
+		20*time.Millisecond,
+		func(string, time.Duration) error {
+			if down.Load() {
+				return errors.New("network down")
+			}
+			return nil
+		},
+		func(_ *PlatformAdapterKook, reason string) {
+			select {
+			case forced <- reason:
+			default:
+			}
+		},
+	)
+
+	ep := &EndPointInfo{EndPointInfoBase: EndPointInfoBase{Enable: true, State: StateConnecting}}
+	pa := &PlatformAdapterKook{EndPoint: ep}
+
+	pa.startKookLinkWatchdog()
+	defer func() {
+		pa.stopKookLinkWatchdog()
+		time.Sleep(20 * time.Millisecond)
+	}()
+
+	select {
+	case reason := <-forced:
+		t.Fatalf("watchdog must not reconnect while the network is down, got %q", reason)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	down.Store(false)
+	select {
+	case reason := <-forced:
+		if reason != "连接中僵死" {
+			t.Fatalf("reconnect reason = %q, want 连接中僵死", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog did not force a reconnect after network recovery")
+	}
+}
+
+// 探测必须同时覆盖 WS 网关和 REST 域名，任一失败都视为网络不健康。
+func TestKookLinkProbeAllAddresses(t *testing.T) {
+	addresses := []string{"nws.test:443", "www.test:443"}
+	var probed atomic.Int32
+	dial := func(addr string, _ time.Duration) error {
+		probed.Add(1)
+		if addr == "www.test:443" {
+			return errors.New("dns failure")
+		}
+		return nil
+	}
+
+	err := kookLinkProbe(addresses, dial)
+	if err == nil {
+		t.Fatal("probe should fail when one dependency is unreachable")
+	}
+	if !strings.Contains(err.Error(), "www.test:443") {
+		t.Fatalf("probe error = %v, want it to name the failing address", err)
+	}
+	if got := probed.Load(); got != 2 {
+		t.Fatalf("probed %d addresses, want 2", got)
 	}
 }
 
@@ -154,6 +294,7 @@ func TestKookLinkWatchdogStartStopIdempotent(t *testing.T) {
 		time.Millisecond,
 		kookLinkMinDownDuration,
 		kookLinkReconnectCooldown,
+		time.Hour,
 		func(string, time.Duration) error { return nil },
 		func(*PlatformAdapterKook, string) {},
 	)
@@ -174,17 +315,13 @@ func TestKookLinkWatchdogStartStopIdempotent(t *testing.T) {
 	pa.stopKookLinkWatchdog() // 重复 stop 不应 panic
 }
 
-var (
-	forcedMu    sync.Mutex
-	forcedCalls int
-)
-
 func withKookLinkWatchdogTestVars(
 	t *testing.T,
 	interval time.Duration,
 	confirm time.Duration,
 	minDown time.Duration,
 	cooldown time.Duration,
+	stall time.Duration,
 	dial func(string, time.Duration) error,
 	force func(*PlatformAdapterKook, string),
 ) {
@@ -193,22 +330,25 @@ func withKookLinkWatchdogTestVars(
 	oldConfirm := kookLinkConfirmDelay
 	oldMinDown := kookLinkMinDownDuration
 	oldCooldown := kookLinkReconnectCooldown
+	oldStall := kookLinkConnectingStallTimeout
+	oldAddrs := kookLinkProbeAddresses
 	oldDial := kookLinkProbeDial
 	oldForce := kookLinkWatchdogForce
 	kookLinkProbeInterval = interval
 	kookLinkConfirmDelay = confirm
 	kookLinkMinDownDuration = minDown
 	kookLinkReconnectCooldown = cooldown
+	kookLinkConnectingStallTimeout = stall
+	kookLinkProbeAddresses = []string{"nws.test:443", "www.test:443"}
 	kookLinkProbeDial = dial
 	kookLinkWatchdogForce = force
-	forcedMu.Lock()
-	forcedCalls = 0
-	forcedMu.Unlock()
 	t.Cleanup(func() {
 		kookLinkProbeInterval = oldInterval
 		kookLinkConfirmDelay = oldConfirm
 		kookLinkMinDownDuration = oldMinDown
 		kookLinkReconnectCooldown = oldCooldown
+		kookLinkConnectingStallTimeout = oldStall
+		kookLinkProbeAddresses = oldAddrs
 		kookLinkProbeDial = oldDial
 		kookLinkWatchdogForce = oldForce
 	})

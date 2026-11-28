@@ -57,6 +57,13 @@ var (
 	kookLinkMinDownDuration = 5 * time.Second
 	// kookLinkReconnectCooldown 限制连续闪断时的完整重连频率。
 	kookLinkReconnectCooldown = 2 * time.Minute
+	// kookLinkConnectingStallTimeout 是端点停留在「连接中」后判定为僵死的
+	// 时长。SDK 的 resume 预算耗尽后可能不再发起新的重连，心跳协程也随之
+	// 消失；超过该时长且网络探测正常时，由适配器强制完整重登。
+	kookLinkConnectingStallTimeout = 2 * time.Minute
+	// kookLinkProbeAddresses 同时覆盖 WebSocket 网关和 REST 网关。DNS 半
+	// 故障时两个域名可能只有一个能解析，只探一个会把断网误判成已恢复。
+	kookLinkProbeAddresses = []string{"nws.kaiheila.cn:443", "www.kookapp.cn:443"}
 	// kookLinkProbeDial 可在测试中替换。
 	kookLinkProbeDial = func(addr string, timeout time.Duration) error {
 		conn, err := net.DialTimeout("tcp", addr, timeout)
@@ -76,10 +83,32 @@ var (
 const (
 	// kookLinkProbeTimeout 是单次 TCP 探测超时。
 	kookLinkProbeTimeout = 3 * time.Second
-	// kookLinkProbeAddress 与 KOOK WebSocket 网关地址一致。当前运行环境的
-	// no_proxy 已覆盖 .kaiheila.cn，TCP 探测和 WS 都走直连。
-	kookLinkProbeAddress = "nws.kaiheila.cn:443"
 )
+
+// kookLinkWatchdogConfig 是看门狗启动时的参数快照。启动后不再读取包级
+// 变量，避免测试替换探测函数时与运行中的循环发生数据竞争。
+type kookLinkWatchdogConfig struct {
+	interval     time.Duration
+	confirmDelay time.Duration
+	minDown      time.Duration
+	cooldown     time.Duration
+	stallTimeout time.Duration
+	addresses    []string
+	dial         func(string, time.Duration) error
+	force        func(*PlatformAdapterKook, string)
+}
+
+// kookLinkProbe 探测全部 KOOK 依赖域名；任一失败即视为网络不健康。当前
+// 运行环境的 no_proxy 已覆盖 .kaiheila.cn，TCP 探测和 WS 都走直连。
+func kookLinkProbe(addresses []string, dial func(string, time.Duration) error) error {
+	var errs []error
+	for _, addr := range addresses {
+		if err := dial(addr, kookLinkProbeTimeout); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", addr, err))
+		}
+	}
+	return errors.Join(errs...)
+}
 
 // kookZapWriter 把 KOOK SDK 的 error 日志转发到余烬日志。SDK 原先被
 // ConsoleWriterShutUp 完全静默，连接失败时日志里只剩「正在启用」。
@@ -435,8 +464,19 @@ func (pa *PlatformAdapterKook) startKookLinkWatchdog() {
 	pa.kookLinkWatchdogCancel = cancel
 	pa.kookLinkWatchdogMu.Unlock()
 
-	zap.S().Named(logger.LogKeyAdapter).Infof("KOOK 网络闪断看门狗已启动（探测间隔 %v）", kookLinkProbeInterval)
-	go pa.kookLinkWatchdogLoop(cancel)
+	// 参数在启动时同步取快照，循环内不再读取包级变量。
+	cfg := kookLinkWatchdogConfig{
+		interval:     kookLinkProbeInterval,
+		confirmDelay: kookLinkConfirmDelay,
+		minDown:      kookLinkMinDownDuration,
+		cooldown:     kookLinkReconnectCooldown,
+		stallTimeout: kookLinkConnectingStallTimeout,
+		addresses:    append([]string(nil), kookLinkProbeAddresses...),
+		dial:         kookLinkProbeDial,
+		force:        kookLinkWatchdogForce,
+	}
+	zap.S().Named(logger.LogKeyAdapter).Infof("KOOK 网络闪断看门狗已启动（探测间隔 %v）", cfg.interval)
+	go pa.kookLinkWatchdogLoop(cancel, cfg)
 }
 
 // stopKookLinkWatchdog 停止网络闪断看门狗。
@@ -449,40 +489,56 @@ func (pa *PlatformAdapterKook) stopKookLinkWatchdog() {
 	}
 }
 
-// kookLinkWatchdogLoop 周期探测网络；只在「断过、又恢复、且当前会话早于
-// 断网」时强制完整重连。SDK 在断网期间自己重连成功时，会话时间会晚于
-// 断网时间，这里会跳过，避免重复断开。
-func (pa *PlatformAdapterKook) kookLinkWatchdogLoop(cancel chan struct{}) {
+// kookLinkWatchdogLoop 周期探测网络，并在两种情况下强制完整重连：
+//  1. 网络断过又恢复，且当前会话早于断网——SDK 可能留下「心跳正常但事件
+//     不来」的半死会话；
+//  2. 端点持续停留在「连接中」超过 kookLinkConnectingStallTimeout——SDK 的
+//     resume/重建流程可能已经静默停摆，不会再自行恢复。
+//
+// 探测同时覆盖 WS 网关和 REST 域名，避免 DNS 半故障时误判网络已恢复。
+func (pa *PlatformAdapterKook) kookLinkWatchdogLoop(cancel chan struct{}, cfg kookLinkWatchdogConfig) {
 	log := zap.S().Named(logger.LogKeyAdapter)
-	ticker := time.NewTicker(kookLinkProbeInterval)
+	ticker := time.NewTicker(cfg.interval)
 	defer ticker.Stop()
 
 	down := false
 	var downAt time.Time
 	var lastForcedAt time.Time
+	var connectingSince time.Time
 	for {
 		select {
 		case <-cancel:
 			return
 		case <-ticker.C:
 		}
-		if enabled, _, _, _ := pa.endpointSnapshot(); !enabled {
+		enabled, state, _, _ := pa.endpointSnapshot()
+		if !enabled {
 			down = false
+			connectingSince = time.Time{}
 			continue
 		}
-		if err := kookLinkProbeDial(kookLinkProbeAddress, kookLinkProbeTimeout); err != nil {
+		// 记录「连接中」的起始时间，用于发现 SDK 已不再重试的僵死状态。
+		if state == StateConnecting {
+			if connectingSince.IsZero() {
+				connectingSince = time.Now()
+			}
+		} else {
+			connectingSince = time.Time{}
+		}
+
+		if err := kookLinkProbe(cfg.addresses, cfg.dial); err != nil {
 			if !down {
 				// 首次失败不立即判定断网：2 秒后复查一次，过滤 DNS 抖动
 				// 或单次握手失败，避免一次探测失败就断开正常会话。
 				firstFailAt := time.Now()
-				timer := time.NewTimer(kookLinkConfirmDelay)
+				timer := time.NewTimer(cfg.confirmDelay)
 				select {
 				case <-timer.C:
 				case <-cancel:
 					timer.Stop()
 					return
 				}
-				if retryErr := kookLinkProbeDial(kookLinkProbeAddress, kookLinkProbeTimeout); retryErr != nil {
+				if retryErr := kookLinkProbe(cfg.addresses, cfg.dial); retryErr != nil {
 					down = true
 					downAt = firstFailAt
 					log.Warnf("KOOK 网络探测连续失败，等待恢复后检查会话: %v", retryErr)
@@ -492,28 +548,49 @@ func (pa *PlatformAdapterKook) kookLinkWatchdogLoop(cancel chan struct{}) {
 			}
 			continue
 		}
+
+		now := time.Now()
+		enabled, state, _, _ = pa.endpointSnapshot()
+		if !enabled {
+			down = false
+			connectingSince = time.Time{}
+			continue
+		}
 		if !down {
+			// 网络正常但端点长时间停在「连接中」：SDK 可能已经停止重试，
+			// 不能继续等它自己恢复。
+			if state == StateConnecting && !connectingSince.IsZero() &&
+				now.Sub(connectingSince) >= cfg.stallTimeout &&
+				(lastForcedAt.IsZero() || now.Sub(lastForcedAt) >= cfg.cooldown) {
+				lastForcedAt = now
+				log.Warnf("KOOK 已停留在连接中 %v，网络探测正常，触发完整重连",
+					now.Sub(connectingSince).Round(time.Second))
+				connectingSince = now
+				if cfg.force != nil {
+					cfg.force(pa, "连接中僵死")
+				} else {
+					pa.forceFullKookReconnect("连接中僵死")
+				}
+			}
 			continue
 		}
 		down = false
-		now := time.Now()
-		if !lastForcedAt.IsZero() && now.Sub(lastForcedAt) < kookLinkReconnectCooldown {
+		if !lastForcedAt.IsZero() && now.Sub(lastForcedAt) < cfg.cooldown {
 			// 连续闪断时限制完整重连频率，避免断网抖动导致反复重登。
 			continue
 		}
-		enabled, state, _, _ := pa.endpointSnapshot()
 		lastNs := pa.kookLastConnectedUnix.Load()
 		var lastConnected time.Time
 		if lastNs > 0 {
 			lastConnected = time.Unix(0, lastNs)
 		}
-		if !kookLinkWatchdogShouldForce(enabled, state, lastConnected, downAt, now) {
+		if !kookLinkWatchdogShouldForce(enabled, state, lastConnected, downAt, now, cfg.minDown) {
 			continue
 		}
 		lastForcedAt = now
 		log.Warnf("KOOK 网络已恢复，当前会话早于断网，触发完整重连")
-		if kookLinkWatchdogForce != nil {
-			kookLinkWatchdogForce(pa, "网络闪断恢复")
+		if cfg.force != nil {
+			cfg.force(pa, "网络闪断恢复")
 		} else {
 			pa.forceFullKookReconnect("网络闪断恢复")
 		}
@@ -521,11 +598,11 @@ func (pa *PlatformAdapterKook) kookLinkWatchdogLoop(cancel chan struct{}) {
 }
 
 // kookLinkWatchdogShouldForce 判断是否需要在网络恢复后完整重连。
-func kookLinkWatchdogShouldForce(enabled bool, state EndpointState, lastConnected, downAt, now time.Time) bool {
+func kookLinkWatchdogShouldForce(enabled bool, state EndpointState, lastConnected, downAt, now time.Time, minDown time.Duration) bool {
 	if !enabled || state != StateConnected {
 		return false
 	}
-	if now.Sub(downAt) < kookLinkMinDownDuration {
+	if now.Sub(downAt) < minDown {
 		return false
 	}
 	if lastConnected.IsZero() {
@@ -1440,6 +1517,9 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 	s.SetReconnectStartHandler(func() {
 		if pa.setSessionStateIfCurrent(s, true, StateConnecting) {
 			pa.saveState()
+			// 启动阶段的首连失败不会经过「连接成功」分支，必须在这里启动
+			// 看门狗，才能覆盖「连接中」长时间不恢复的僵死状态。
+			pa.startKookLinkWatchdog()
 		}
 	})
 	self, err := pa.fetchKookSelf(s, log)
@@ -1517,6 +1597,7 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 				pa.startKookLinkWatchdog()
 			}
 		}
+		pa.startKookLinkWatchdog()
 		pa.saveKookResumeState(s)
 		s.ReconnectAsync()
 		pa.saveState()
@@ -1645,6 +1726,7 @@ func (pa *PlatformAdapterKook) setEnableInternal(enable bool) {
 					pa.startKookLinkWatchdog()
 				}
 			}
+			pa.startKookLinkWatchdog()
 			pa.saveKookResumeState(session)
 			session.ReconnectAsync()
 			pa.saveState()
