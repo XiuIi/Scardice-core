@@ -270,6 +270,9 @@ type Dice struct {
 
 	CensorManager *CensorManager `json:"-" yaml:"-"`
 
+	outputStyleMu    sync.RWMutex
+	outputStyleAudit outputStyleAuditBuffer
+
 	AttrsManager *AttrsManager `json:"-" yaml:"-"`
 
 	Config Config `json:"-" yaml:"-"`

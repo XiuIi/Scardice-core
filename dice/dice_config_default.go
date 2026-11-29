@@ -133,4 +133,5 @@ var DefaultConfig = Config{
 		},
 		DiceMasters: []string{"UI:1001"},
 	},
+	OutputStyleConfig{},
 }

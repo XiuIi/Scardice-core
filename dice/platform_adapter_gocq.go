@@ -965,6 +965,9 @@ func (pa *PlatformAdapterGocq) Serve() int {
 							VarSetValueStr(ctx, "$t帐号ID", stdID)
 							VarSetValueStr(ctx, "$t账号ID", stdID)
 							text := DiceFormat(ctx, group.GroupWelcomeMessage)
+							if ctx.Dice != nil {
+								text, _ = ctx.Dice.applyOutputStyle(msg.GroupID, true, text)
+							}
 							for _, i := range ctx.SplitText(text) {
 								doSleepQQ(ctx)
 								pa.SendToGroup(ctx, msg.GroupID, strings.TrimSpace(i), "")

@@ -48,6 +48,9 @@ type Config struct {
 
 	// 其它设置，包含由于被导出无法从 Dice 上迁移过来的配置项，为了在 DefaultConfig 上统一设置默认值增加此结构
 	DirtyConfig `yaml:",inline"`
+
+	// 发言风格设置：只做局部改写与脱敏，不参与敏感词拦截与处罚
+	OutputStyle OutputStyleConfig `json:"outputStyle" yaml:"outputStyle"`
 }
 
 func NewConfig(d *Dice) Config {

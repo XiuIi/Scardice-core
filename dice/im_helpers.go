@@ -572,6 +572,12 @@ func replyGroupRaw(ctx *MsgContext, msg *Message, text string, flag string, name
 
 	text = prependOfficialQQNameCard(nameCardLine, text)
 
+	var styleHits []string
+	styleBeforeLen := 0
+	if d := ctx.Dice; d != nil {
+		text, styleHits, styleBeforeLen = d.applyOutputStyleRewrite(text)
+	}
+
 	if ctx.Dice.Config.RateLimitEnabled && msg.Platform == "QQ" {
 		if !spamCheckPerson(ctx, msg) {
 			spamCheckGroup(ctx, msg)
@@ -604,6 +610,9 @@ func replyGroupRaw(ctx *MsgContext, msg *Message, text string, flag string, name
 				text = DiceFormatTmpl(ctx, "核心:拦截_完全拦截_发出的消息")
 			}
 		}
+	}
+	if d := ctx.Dice; d != nil {
+		text = d.applyOutputStyleSuffix(msg.GroupID, true, styleBeforeLen, text, styleHits)
 	}
 	replyGroupRawNoCheck(withOfficialQQNameCardContext(ctx, nameCardLine), msg, text, flag)
 }
@@ -650,6 +659,12 @@ func replyPersonRaw(ctx *MsgContext, msg *Message, text string, flag string, nam
 
 	text = prependOfficialQQNameCard(nameCardLine, text)
 
+	var styleHits []string
+	styleBeforeLen := 0
+	if d := ctx.Dice; d != nil {
+		text, styleHits, styleBeforeLen = d.applyOutputStyleRewrite(text)
+	}
+
 	if ctx.Dice.Config.RateLimitEnabled && msg.Platform == "QQ" {
 		spamCheckPerson(ctx, msg)
 	}
@@ -679,6 +694,9 @@ func replyPersonRaw(ctx *MsgContext, msg *Message, text string, flag string, nam
 				text = DiceFormatTmpl(ctx, "核心:拦截_完全拦截_发出的消息")
 			}
 		}
+	}
+	if d := ctx.Dice; d != nil {
+		text = d.applyOutputStyleSuffix(msg.Sender.UserID, false, styleBeforeLen, text, styleHits)
 	}
 	replyPersonRawNoCheck(withOfficialQQNameCardContext(ctx, nameCardLine), msg, text, flag)
 }

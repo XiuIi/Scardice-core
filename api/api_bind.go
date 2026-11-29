@@ -842,6 +842,12 @@ func Bind(e *echo.Echo, _myDice *dice.DiceManager) {
 	e.GET(prefix+"/censor/files/template/txt", censorGetTxtFileTemplate)
 	e.GET(prefix+"/censor/logs/page", censorGetLogPage)
 
+	e.GET(prefix+"/output-style/get", outputStyleGet)
+	e.POST(prefix+"/output-style/set", outputStyleSet)
+	e.POST(prefix+"/output-style/test", outputStyleTest)
+	e.GET(prefix+"/output-style/audit", outputStyleAuditGet)
+	e.POST(prefix+"/output-style/audit/clear", outputStyleAuditClear)
+
 	e.GET(prefix+"/resource/page", resourceGetList)
 	e.GET(prefix+"/resource/download", resourceDownload)
 	e.POST(prefix+"/resource", resourceUpload)

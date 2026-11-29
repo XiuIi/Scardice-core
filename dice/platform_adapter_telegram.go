@@ -197,6 +197,9 @@ func (pa *PlatformAdapterTelegram) groupNewMember(msg *Message, msgRaw *tgbotapi
 		VarSetValueStr(ctx, "$t账号ID", stdID)
 		groupName := msgRaw.Chat.Title
 		text := DiceFormat(ctx, groupInfo.GroupWelcomeMessage)
+		if ctx.Dice != nil {
+			text, _ = ctx.Dice.applyOutputStyle(msg.GroupID, true, text)
+		}
 		logger.Infof("发送欢迎致辞，群: <%s>(%d),新成员id:%d", groupName, msgRaw.Chat.ID, member.ID)
 		for _, i := range ctx.SplitText(text) {
 			pa.SendToGroup(ctx, msg.GroupID, strings.TrimSpace(i), "")
