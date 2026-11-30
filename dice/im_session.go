@@ -1809,7 +1809,9 @@ func (s *IMSession) EndPointsRawSnapshot() []*EndPointInfo {
 	}
 	s.endpointsMu.RLock()
 	defer s.endpointsMu.RUnlock()
-	return append([]*EndPointInfo(nil), s.EndPoints...)
+	out := make([]*EndPointInfo, len(s.EndPoints))
+	copy(out, s.EndPoints)
+	return out
 }
 
 // AddEndPoint 并发安全地追加端点。

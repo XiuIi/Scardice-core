@@ -221,7 +221,7 @@ func collectOverviewEndpoints(d *dice.Dice) []overviewEndpointInfo {
 	if d == nil || d.ImSession == nil {
 		return items
 	}
-	for _, ep := range d.ImSession.EndPoints {
+	for _, ep := range d.ImSession.EndPointsRawSnapshot() {
 		if ep == nil {
 			continue
 		}

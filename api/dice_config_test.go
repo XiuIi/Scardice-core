@@ -99,3 +99,27 @@ func TestDiceConfigSetLogGapFillEnable(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateDiceConfigJSONRejectsWrongTypes(t *testing.T) {
+	cases := []map[string]interface{}{
+		{"onlyLogCommandInGroup": "true"},
+		{"commandPrefix": "x"},
+		{"commandPrefix": []interface{}{1}},
+		{"maxExecuteTime": 10},
+		{"extDefaultSettings": []interface{}{nil}},
+		{"quitInactiveThreshold": []interface{}{1}},
+	}
+	for _, input := range cases {
+		if err := validateDiceConfigJSON(input); err == nil {
+			t.Fatalf("validateDiceConfigJSON(%#v) should fail", input)
+		}
+	}
+	if err := validateDiceConfigJSON(map[string]interface{}{
+		"onlyLogCommandInGroup": true,
+		"commandPrefix":         []interface{}{".", "。"},
+		"maxExecuteTime":        "10",
+		"quitInactiveThreshold": float64(7),
+	}); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+}

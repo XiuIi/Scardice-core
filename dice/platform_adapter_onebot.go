@@ -77,6 +77,16 @@ type PlatformAdapterOnebot struct {
 	reverseSessionMu       sync.Mutex
 	activeReverseSessionID string
 
+	// 当前活动的 WebSocket。重连/新对端接入时关闭旧连接，并只处理当前
+	// 会话的事件，避免旧 socket 继续执行指令造成重复回复。
+	sessionMu          sync.Mutex
+	currentKws         *socketio.WebsocketWrapper
+	currentSessionUUID string
+
+	// connection_lost 后的最小重连等待。只在“曾经连上后断开”时设置，
+	// 首次 enable 仍立即连接。
+	reconnectDelay atomic.Int64
+
 	echoServer *echo.Echo
 
 	sm                  *loopfsm.FSM
@@ -744,6 +754,9 @@ func (p *PlatformAdapterOnebot) hasMessageSeq() bool {
 
 // onConnected 连接成功的回调函数
 func (p *PlatformAdapterOnebot) onConnected(kws *socketio.WebsocketWrapper) {
+	// 先接管当前会话，再关闭旧连接。关闭旧连接会触发它的 OnDisconnected，
+	// 但事件处理会通过 isCurrentKws 丢弃非当前会话的事件。
+	p.setCurrentConnection(kws)
 	// 连接成功，获取当前登录状态
 	p.sendEmitter = emitter.NewEVEmitter(kws)
 	info, err := p.sendEmitter.GetLoginInfo(p.ctx)
@@ -770,6 +783,69 @@ func (p *PlatformAdapterOnebot) onConnected(kws *socketio.WebsocketWrapper) {
 	if p.EndPoint != nil && p.EndPoint.Session != nil {
 		p.EndPoint.Session.Parent.scheduleLogGapReconcile(3 * time.Second)
 	}
+}
+
+func (p *PlatformAdapterOnebot) setCurrentConnection(kws *socketio.WebsocketWrapper) {
+	var old *socketio.WebsocketWrapper
+	p.sessionMu.Lock()
+	old = p.currentKws
+	p.currentKws = kws
+	if kws == nil {
+		p.currentSessionUUID = ""
+	} else {
+		p.currentSessionUUID = kws.GetUUID()
+	}
+	p.sessionMu.Unlock()
+	if old != nil && old != kws {
+		// 关闭旧会话；它的断线回调会因 UUID 不匹配而被忽略。
+		old.Close()
+	}
+}
+
+func (p *PlatformAdapterOnebot) closeCurrentConnection() {
+	p.sessionMu.Lock()
+	old := p.currentKws
+	if old == nil {
+		p.sessionMu.Unlock()
+		return
+	}
+	p.currentKws = nil
+	// 非空哨兵：关闭旧连接后，它的 OnDisconnected/OnConnectError 都视为旧事件，
+	// 不会把新状态机打回 connecting。
+	p.currentSessionUUID = "\x00closed"
+	p.sessionMu.Unlock()
+	old.Close()
+}
+
+func (p *PlatformAdapterOnebot) isCurrentKws(kws *socketio.WebsocketWrapper) bool {
+	if kws == nil {
+		return false
+	}
+	p.sessionMu.Lock()
+	defer p.sessionMu.Unlock()
+	return p.currentSessionUUID != "" && p.currentSessionUUID == kws.GetUUID()
+}
+
+func (p *PlatformAdapterOnebot) isStaleKws(kws *socketio.WebsocketWrapper) bool {
+	if kws == nil {
+		return false
+	}
+	p.sessionMu.Lock()
+	defer p.sessionMu.Unlock()
+	// 哨兵表示“旧连接正在关闭、新连接尚未建立”，此时新连接的建连错误
+	// 仍必须交给状态机；只有已经存在另一个真实会话时才忽略。
+	return p.currentSessionUUID != "" &&
+		p.currentSessionUUID != "\x00closed" &&
+		p.currentSessionUUID != kws.GetUUID()
+}
+
+func (p *PlatformAdapterOnebot) isReplacedKws(kws *socketio.WebsocketWrapper) bool {
+	if kws == nil {
+		return false
+	}
+	p.sessionMu.Lock()
+	defer p.sessionMu.Unlock()
+	return p.currentSessionUUID != "" && p.currentSessionUUID != kws.GetUUID()
 }
 
 // initializeCommonResources 初始化公共资源（移除sync.Once限制，允许重新初始化）
@@ -813,6 +889,10 @@ func (p *PlatformAdapterOnebot) initializeCommonResources() {
 			if !p.isServer() {
 				return
 			}
+			if !p.isCurrentKws(payload.Kws) {
+				// 旧对端/被替换会话的断开不应影响当前连接。
+				return
+			}
 			p.logger.Infof("[反向WS] 连接断开，会话ID: %s", payload.SocketUUID)
 
 			p.reverseSessionMu.Lock()
@@ -828,6 +908,9 @@ func (p *PlatformAdapterOnebot) initializeCommonResources() {
 			_ = p.sm.Event(context.Background(), "reverse_peer_lost")
 		})
 		p.websocketManager.On(OnebotReceiveMessage, func(payload *socketio.EventPayload) {
+			if !p.isCurrentKws(payload.Kws) {
+				return
+			}
 			var echoer emitter.Response[sonic.NoCopyRawMessage]
 			if err := sonic.Unmarshal(payload.Data, &echoer); err != nil {
 				p.logger.Errorf("echo 数据传输异常 %v", err)
@@ -868,6 +951,10 @@ func (p *PlatformAdapterOnebot) initializeCommonResources() {
 
 // setupClientConnection 设置客户端连接
 func (p *PlatformAdapterOnebot) setupClientConnection() error {
+	// 同一账号只保留一个活动 WebSocket。旧连接未关闭时先关闭，
+	// 避免 get_login_info 重试反复叠加连接、旧 socket 继续上报事件。
+	p.closeCurrentConnection()
+
 	options := socketio.ClientOptions{
 		RequestHeader: http.Header{},
 	}
@@ -878,11 +965,18 @@ func (p *PlatformAdapterOnebot) setupClientConnection() error {
 	client := p.websocketManager.NewClient(p.ConnectURL, options)
 
 	client.OnConnectError = func(err error) {
+		if p.isStaleKws(client) {
+			return
+		}
 		p.logger.Errorf("连接失败: %v", err)
 		_ = p.sm.Event(context.Background(), "connect_fail")
 	}
 
 	client.OnDisconnected = func(err error) {
+		// 旧连接被新连接替换后，它的断线回调不能把新连接状态机打回 connecting。
+		if p.isReplacedKws(client) {
+			return
+		}
 		if err != nil {
 			var closeErr *websocket.CloseError
 			if errors.As(err, &closeErr) && closeErr.Code == 1002 {
@@ -895,6 +989,9 @@ func (p *PlatformAdapterOnebot) setupClientConnection() error {
 		} else {
 			p.logger.Warn("连接意外断开")
 		}
+		// 已连接后断开：先等待最小退避再进入 connecting，避免协议端
+		// “接受后立即关闭”形成无间隔重连风暴。
+		p.reconnectDelay.Store(int64(onebotRetryDelay(1)))
 		_ = p.sm.Event(context.Background(), "connection_lost")
 	}
 
@@ -994,6 +1091,7 @@ func (p *PlatformAdapterOnebot) setupServerConnection() error {
 func (p *PlatformAdapterOnebot) cleanupResources() {
 	// 设置主动关闭标志
 	p.isShuttingDown = true
+	p.closeCurrentConnection()
 
 	p.reverseSessionMu.Lock()
 	p.activeReverseSessionID = ""
@@ -1249,6 +1347,11 @@ func (p *PlatformAdapterOnebot) cbEnterConnecting(_ context.Context, _ *loopfsm.
 	// Enable 表示“用户期望启用”，不应由连接成功与否决定；否则连接中/失败会把配置写成禁用，重启后不会自动启动。
 	p.EndPoint.Enable = p.desiredEnabled
 	p.updateAndSave()
+	if delay := time.Duration(p.reconnectDelay.Swap(0)); delay > 0 {
+		if !p.waitBeforeReconnect(delay) {
+			return
+		}
+	}
 	if err := p.startConnection(); err != nil {
 		_ = p.sm.Event(context.Background(), "connect_fail")
 		return
@@ -1256,6 +1359,35 @@ func (p *PlatformAdapterOnebot) cbEnterConnecting(_ context.Context, _ *loopfsm.
 	if p.isServer() {
 		// 反向 WS 监听器已就绪，但还没有协议端接入。
 		_ = p.sm.Event(context.Background(), "listen_ok")
+	}
+}
+
+// waitBeforeReconnect 在断线后的最小退避期间等待；用户禁用或上下文取消时尽快返回 false。
+func (p *PlatformAdapterOnebot) waitBeforeReconnect(delay time.Duration) bool {
+	deadline := time.Now().Add(delay)
+	for {
+		if !p.desiredEnabled {
+			return false
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return p.desiredEnabled
+		}
+		wait := time.Second
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		if p.ctx == nil {
+			<-timer.C
+			continue
+		}
+		select {
+		case <-timer.C:
+		case <-p.ctx.Done():
+			timer.Stop()
+			return false
+		}
 	}
 }
 

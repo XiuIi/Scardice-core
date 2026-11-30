@@ -29,6 +29,28 @@ func TestOutputStyleRedactSecrets(t *testing.T) {
 	}
 }
 
+func TestOutputStyleRedactSecretsQuotedAndAliases(t *testing.T) {
+	cases := map[string]string{
+		`password: "correct horse battery"`:      `password: "[已隐藏]"`,
+		`密码："我的 秘密口令"`:                           `密码："[已隐藏]"`,
+		`aws_secret_access_key = AKIA1234567890`: `aws_secret_access_key = [已隐藏]`,
+		`access_key_id=AKIA1234567890`:           `access_key_id=[已隐藏]`,
+		`client_secret: sk-abcdefghijklmnop`:     `client_secret: [已隐藏]`,
+		`token=abc123 正常文本`:                      `token=[已隐藏] 正常文本`,
+	}
+	for input, want := range cases {
+		got := redactOutputSecrets(input, nil)
+		if got != want {
+			t.Fatalf("redactOutputSecrets(%q) = %q, want %q", input, got, want)
+		}
+		for _, secret := range []string{"correct horse battery", "我的 秘密口令", "AKIA1234567890"} {
+			if strings.Contains(got, secret) && strings.Contains(input, secret) {
+				t.Fatalf("敏感值未隐藏: %q in %q", secret, got)
+			}
+		}
+	}
+}
+
 func TestOutputStyleStripEmojiKeepsDecorations(t *testing.T) {
 	got := outputStyleEmojiRe.ReplaceAllString("😀🎲❤️★☆🇨🇳1️⃣", "")
 	if got != "★☆" {

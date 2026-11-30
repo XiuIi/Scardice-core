@@ -356,6 +356,7 @@ func (pa *PlatformAdapterRed) Serve() int {
 
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
 
 	wsUrl := url.URL{
 		Scheme: "ws",
@@ -442,7 +443,11 @@ func (pa *PlatformAdapterRed) Serve() int {
 		for {
 			msgType, msgData, err := conn.ReadMessage()
 			if err != nil {
-				interrupt <- os.Interrupt
+				// 主循环可能已经退出；用非阻塞发送避免读协程永久卡住。
+				select {
+				case interrupt <- os.Interrupt:
+				default:
+				}
 				return
 			}
 			switch msgType {
@@ -466,7 +471,7 @@ func (pa *PlatformAdapterRed) Serve() int {
 			case websocket.CloseMessage:
 				log.Debug("server close")
 				pa.conn = nil
-				done <- struct{}{}
+				return
 			case websocket.PingMessage:
 			case websocket.PongMessage:
 			}
@@ -476,6 +481,9 @@ func (pa *PlatformAdapterRed) Serve() int {
 	for {
 		select {
 		case <-done:
+			// 读协程已结束（对端关闭或读错误）。返回非 0 让 serverRed
+			// 按原有 5 次上限重连，不能在这里空转占满一个核。
+			return 1
 		case <-interrupt:
 			log.Debug("red interrupt")
 
@@ -489,6 +497,7 @@ func (pa *PlatformAdapterRed) Serve() int {
 			case <-done:
 			case <-time.After(time.Second):
 			}
+			return 1
 		}
 	}
 }

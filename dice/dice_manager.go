@@ -79,6 +79,9 @@ type DiceManager struct { //nolint:revive
 	backupLock     sync.Mutex
 	backupProgress backupProgressTracker
 
+	// saveMu 串行化 dice.yaml 保存，避免 UI 保存密码/备份配置时并发覆盖。
+	saveMu sync.Mutex
+
 	AppBootTime      int64
 	AppVersionCode   int64
 	AppVersionOnline *VersionInfo
@@ -264,6 +267,9 @@ func (dm *DiceManager) LoadDice() (bool, error) {
 }
 
 func (dm *DiceManager) Save() {
+	dm.saveMu.Lock()
+	defer dm.saveMu.Unlock()
+
 	var dc Configs
 	dc.ServeAddress = dm.ServeAddress
 	dc.TrayTooltip = dm.GetTrayTooltip()

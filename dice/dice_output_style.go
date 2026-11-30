@@ -47,10 +47,11 @@ type outputStyleAuditBuffer struct {
 }
 
 var (
-	// 常见键值形式的凭据：保留标签与分隔符，只隐藏值。
-	outputStyleSecretKVRe = regexp.MustCompile(`(?i)\b(token|access[_-]?token|refresh[_-]?token|api[_-]?key|secret|password|passwd|pwd)(\s*[:=：]\s*)(["']?)([^\s"',;)\]}>，。；\[]{3,})`)
+	// 常见键值形式的凭据：只匹配“键 + 分隔符”，值由 redactKeyValueSecrets
+	// 单独解析，支持引号内空格和常见云厂商密钥字段。
+	outputStyleSecretKVRe = regexp.MustCompile(`(?i)\b((?:aws[_-]?)?(?:secret[_-]?access[_-]?key|access[_-]?key(?:[_-]?id)?|client[_-]?secret|private[_-]?key|sign[_-]?key|secret[_-]?key|secret|access[_-]?token|refresh[_-]?token|api[_-]?key|token|password|passwd|pwd|authorization))(\s*[:=：]\s*)`)
 	// 中文标签形式的凭据。
-	outputStyleSecretCNRe = regexp.MustCompile(`(密码|口令|令牌|解锁码)(\s*[:：=]\s*)(["']?)([^\s"',;)\]}>，。；\[]{3,})`)
+	outputStyleSecretCNRe = regexp.MustCompile(`((?:密钥|私钥|凭据|密码|口令|令牌|解锁码))(\s*[:：=]\s*)`)
 	// 常见密钥前缀，值本身即可识别。
 	outputStyleSecretKeyRe = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{12,}`)
 	// Bearer 令牌。
@@ -178,8 +179,8 @@ func applyOutputStyleConfig(cfg OutputStyleConfig, text string) (string, []strin
 }
 
 func redactOutputSecrets(text string, extraHidden []string) string {
-	text = outputStyleSecretKVRe.ReplaceAllString(text, "${1}${2}${3}"+outputStyleHiddenPlaceholder)
-	text = outputStyleSecretCNRe.ReplaceAllString(text, "${1}${2}${3}"+outputStyleHiddenPlaceholder)
+	text = redactKeyValueSecrets(text, outputStyleSecretKVRe)
+	text = redactKeyValueSecrets(text, outputStyleSecretCNRe)
 	text = outputStyleSecretKeyRe.ReplaceAllString(text, "sk-"+outputStyleHiddenPlaceholder)
 	text = outputStyleBearerRe.ReplaceAllString(text, "Bearer "+outputStyleHiddenPlaceholder)
 	for _, item := range extraHidden {
@@ -189,6 +190,87 @@ func redactOutputSecrets(text string, extraHidden []string) string {
 		text = strings.ReplaceAll(text, item, outputStyleHiddenPlaceholder)
 	}
 	return text
+}
+
+// redactKeyValueSecrets 在“键 + 分隔符”之后解析值：
+// - 引号包裹的值允许包含空格，保留引号只替换内容；
+// - 裸值在空白或常见分隔符处结束；
+// - 少于 3 个字符或已经是占位符时不处理，避免误伤短文本。
+func redactKeyValueSecrets(text string, re *regexp.Regexp) string {
+	matches := re.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, matchEnd := m[0], m[1]
+		if start < last || matchEnd > len(text) {
+			continue
+		}
+		valueStart := matchEnd
+		valueEnd := valueStart
+		if valueStart < len(text) {
+			switch text[valueStart] {
+			case '"', '\'':
+				quote := text[valueStart]
+				i := valueStart + 1
+				for i < len(text) {
+					if text[i] == quote {
+						i++
+						break
+					}
+					i++
+				}
+				valueEnd = i
+			default:
+				i := valueStart
+				for i < len(text) {
+					r, size := utf8.DecodeRuneInString(text[i:])
+					if isSecretValueDelimiter(r) {
+						break
+					}
+					i += size
+				}
+				valueEnd = i
+			}
+		}
+		if valueEnd <= valueStart {
+			continue
+		}
+		value := text[valueStart:valueEnd]
+		raw := value
+		if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') && raw[len(raw)-1] == raw[0] {
+			raw = raw[1 : len(raw)-1]
+		}
+		if utf8.RuneCountInString(raw) < 3 || raw == outputStyleHiddenPlaceholder {
+			continue
+		}
+		b.WriteString(text[last:start])
+		b.WriteString(text[start:valueStart])
+		if value[0] == '"' || value[0] == '\'' {
+			b.WriteByte(value[0])
+			b.WriteString(outputStyleHiddenPlaceholder)
+			b.WriteByte(value[0])
+		} else {
+			b.WriteString(outputStyleHiddenPlaceholder)
+		}
+		last = valueEnd
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func isSecretValueDelimiter(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', ',', ';', ')', ']', '}', '>', '，', '。', '；', '[', '{':
+		return true
+	default:
+		return false
+	}
 }
 
 func (d *Dice) recordOutputStyleAudit(cfg OutputStyleConfig, targetID string, group bool, hits []string, beforeLen int, text string) {

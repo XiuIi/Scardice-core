@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -92,6 +93,94 @@ func DiceConfig(c echo.Context) error {
 	return c.JSON(http.StatusOK, info)
 }
 
+func validateDiceConfigJSON(m map[string]interface{}) error {
+	boolKeys := []string{
+		"onlyLogCommandInGroup", "onlyLogCommandInPrivate", "refuseGroupInvite",
+		"workInQQChannel", "QQChannelLogMessage", "QQChannelAutoOn", "BotExtFreeSwitch",
+		"BotExitWithoutAt", "RateLimitEnabled", "TrustOnlyMode", "AliveNoticeEnable",
+		"logGapFillEnable", "startupSoundEnable", "logSizeNoticeEnable",
+		"customReplyConfigEnable", "textCmdTrustOnly", "ignoreUnaddressedBotCmd",
+		"QQEnablePoke", "playerNameWrapEnable", "mailEnable", "officialQQUseMarkdown",
+		"officialQQUseNameCard", "diskSpaceNoticeEnable", "cocCardMergeForward",
+		"quitInactiveNoticeSummaryMode",
+	}
+	stringKeys := []string{
+		"trayTooltip", "defaultCocRuleIndex", "maxExecuteTime", "maxCocCardGen",
+		"personalReplenishRate", "groupReplenishRate", "diskSpaceNoticeInterval",
+		"UILogLimit", "messageDelayRangeStart", "messageDelayRangeEnd",
+		"friendAddComment", "uiPassword", "serveAddress", "mailFrom", "mailPassword",
+		"mailSmtp", "aliveNoticeValue", "officialQQUseNameCardTemplate", "diceRandomMode",
+	}
+	numberOrStringKeys := []string{
+		"diskSpaceNoticeThresholdMB", "diskSpaceNoticeCooldownMinutes",
+		"logSizeNoticeCount", "quitInactiveThreshold",
+	}
+	floatKeys := []string{
+		"personalBurst", "groupBurst", "spamSameCommandWindowSec",
+		"spamRecoveryMultiplierMax", "quitInactiveBatchSize", "quitInactiveBatchWait",
+	}
+	listKeys := []string{"commandPrefix", "diceMasters", "noticeIds"}
+
+	for _, key := range boolKeys {
+		if v, ok := m[key]; ok {
+			if _, valid := v.(bool); !valid {
+				return fmt.Errorf("%s 必须是布尔值", key)
+			}
+		}
+	}
+	for _, key := range stringKeys {
+		if v, ok := m[key]; ok {
+			if _, valid := v.(string); !valid {
+				return fmt.Errorf("%s 必须是字符串", key)
+			}
+		}
+	}
+	for _, key := range numberOrStringKeys {
+		if v, ok := m[key]; ok {
+			switch v.(type) {
+			case float64, string:
+			default:
+				return fmt.Errorf("%s 必须是数字或字符串", key)
+			}
+		}
+	}
+	for _, key := range floatKeys {
+		if v, ok := m[key]; ok {
+			if _, valid := v.(float64); !valid {
+				return fmt.Errorf("%s 必须是数字", key)
+			}
+		}
+	}
+	for _, key := range listKeys {
+		if v, ok := m[key]; ok {
+			items, valid := v.([]interface{})
+			if !valid {
+				return fmt.Errorf("%s 必须是字符串数组", key)
+			}
+			for _, item := range items {
+				if _, valid := item.(string); !valid {
+					return fmt.Errorf("%s 必须是字符串数组", key)
+				}
+			}
+		}
+	}
+	if v, ok := m["extDefaultSettings"]; ok {
+		items, valid := v.([]interface{})
+		if !valid {
+			return fmt.Errorf("extDefaultSettings 必须是数组")
+		}
+		for _, item := range items {
+			if item == nil {
+				return fmt.Errorf("extDefaultSettings 不能包含空项")
+			}
+			if _, valid := item.(map[string]interface{}); !valid {
+				return fmt.Errorf("extDefaultSettings 的元素必须是对象")
+			}
+		}
+	}
+	return nil
+}
+
 func DiceConfigSet(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
@@ -100,6 +189,19 @@ func DiceConfigSet(c echo.Context) error {
 	jsonMap := make(map[string]interface{})
 	err := json.NewDecoder(c.Request().Body).Decode(&jsonMap)
 	randomModeModified := false
+	if err != nil {
+		myDice.Logger.Error("DiceConfigSet", err)
+		return c.JSON(http.StatusBadRequest, Response{
+			"result": false,
+			"err":    "配置格式不正确",
+		})
+	}
+	if err := validateDiceConfigJSON(jsonMap); err != nil {
+		return c.JSON(http.StatusBadRequest, Response{
+			"result": false,
+			"err":    err.Error(),
+		})
+	}
 
 	stringConvert := func(val interface{}) []string {
 		var lst []string

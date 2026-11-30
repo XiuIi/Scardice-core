@@ -134,7 +134,7 @@ func compressFile(fn string, zipFn string, zipWriter *zip.Writer) error {
 }
 
 func checkUidExists(c echo.Context, uid string) bool {
-	for _, i := range myDice.ImSession.EndPoints {
+	for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 		if pa, ok := i.Adapter.(*dice.PlatformAdapterGocq); ok && pa.UseInPackClient {
 			var relWorkDir string
 			switch pa.BuiltinMode {

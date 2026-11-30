@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -14,12 +15,29 @@ import (
 	"Scardice-core/dice"
 )
 
+// isLoopbackListenAddress 判断 "host:port" 是否只监听回环地址。
+// 无法解析的主机名按非回环处理，宁可要求 token，避免把反向 WS 暴露到网络。
+func isLoopbackListenAddress(address string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func ImConnections(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
 	}
-
-	return c.JSON(http.StatusOK, myDice.ImSession.EndPoints)
+	return c.JSON(http.StatusOK, myDice.ImSession.EndPointsRawSnapshot())
 }
 
 func ImConnectionsGet(c echo.Context) error {
@@ -32,7 +50,7 @@ func ImConnectionsGet(c echo.Context) error {
 	}{}
 	err := c.Bind(&v)
 	if err == nil {
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.ID == v.ID {
 				return c.JSON(http.StatusOK, i)
 			}
@@ -71,7 +89,7 @@ func ImConnectionsSetEnable(c echo.Context) error {
 	}{}
 	err := c.Bind(&v)
 	if err == nil {
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.ID == v.ID {
 				i.SetEnable(myDice, v.Enable)
 				return c.JSON(http.StatusOK, i)
@@ -112,7 +130,7 @@ func ImConnectionsSetData(c echo.Context) error {
 		myDice.Save(false)
 		return c.JSON(http.StatusNotFound, nil)
 	}
-	for _, i := range myDice.ImSession.EndPoints {
+	for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 		if i.ID != v.ID {
 			continue
 		}
@@ -165,7 +183,7 @@ func ImConnectionsGetAssetBaseURL(c echo.Context) error {
 		return c.JSON(http.StatusForbidden, nil)
 	}
 	id := c.QueryParam("id")
-	for _, ep := range myDice.ImSession.EndPoints {
+	for _, ep := range myDice.ImSession.EndPointsRawSnapshot() {
 		if ep.ID != id || ep.ProtocolType != "pureonebot" {
 			continue
 		}
@@ -314,7 +332,7 @@ func ImConnectionsQrcodeGet(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, nil)
 	}
 
-	for _, i := range myDice.ImSession.EndPoints {
+	for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 		if i.ID != v.ID {
 			continue
 		}
@@ -383,7 +401,7 @@ func ImConnectionsCaptchaSet(c echo.Context) error {
 		return err
 	}
 
-	for _, i := range myDice.ImSession.EndPoints {
+	for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 		if i.ID == v.ID {
 			switch i.ProtocolType {
 			case "onebot", "":
@@ -410,7 +428,7 @@ func ImConnectionsSmsCodeSet(c echo.Context) error {
 	err := c.Bind(&v)
 
 	if err == nil {
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.ID == v.ID {
 				switch i.ProtocolType {
 				case "onebot", "":
@@ -438,7 +456,7 @@ func ImConnectionsSmsCodeGet(c echo.Context) error {
 	err := c.Bind(&v)
 
 	if err == nil {
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.ID == v.ID {
 				switch i.ProtocolType {
 				case "onebot", "":
@@ -467,7 +485,7 @@ func ImConnectionsGocqhttpRelogin(c echo.Context) error {
 	}{}
 	err := c.Bind(&v)
 	if err == nil {
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.ID == v.ID {
 				myDice.Logger.Warnf("relogin %s", v.ID)
 				i.Adapter.DoRelogin()
@@ -488,7 +506,7 @@ func ImConnectionsWalleQRelogin(c echo.Context) error {
 	}{}
 	err := c.Bind(&v)
 	if err == nil {
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.ID == v.ID {
 				i.Adapter.DoRelogin()
 				return c.JSON(http.StatusOK, nil)
@@ -509,7 +527,7 @@ func ImConnectionsGocqConfigDownload(c echo.Context) error {
 	}
 
 	id := c.QueryParam("id")
-	for _, i := range myDice.ImSession.EndPoints {
+	for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 		if i.ID == id {
 			buf := packGocqConfig(i.RelWorkDir)
 			return c.Blob(http.StatusOK, "", buf.Bytes())
@@ -934,6 +952,7 @@ func ImConnectionsAddReverseWs(c echo.Context) error {
 	v := struct {
 		Account     string `json:"account"     yaml:"account"`
 		ReverseAddr string `json:"reverseAddr" yaml:"reverseAddr"`
+		Token       string `json:"token"       yaml:"token"`
 	}{}
 
 	err := c.Bind(&v)
@@ -947,8 +966,16 @@ func ImConnectionsAddReverseWs(c echo.Context) error {
 			// 默认只监听本机；需要局域网/公网访问时由用户显式填写地址。
 			reverseAddr = "127.0.0.1:4001"
 		}
+		token := strings.TrimSpace(v.Token)
+		// 反向 WS 没有内置鉴权。监听非回环地址时必须显式设置 token，
+		// 避免任意网络客户端冒充协议端注入事件。
+		if token == "" && !isLoopbackListenAddress(reverseAddr) {
+			return c.JSON(http.StatusBadRequest, map[string]string{
+				"error": "监听非本机地址时，反向 WS 必须设置访问令牌",
+			})
+		}
 		conn := dice.NewOnebotConnItem(dice.AddOnebotEcho{
-			Token:         "", // TODO：反向怎么可怜巴巴的，连个Token都没有吗
+			Token:         token,
 			ConnectURL:    "",
 			ReverseURL:    reverseAddr,
 			ReverseSuffix: "/ws",

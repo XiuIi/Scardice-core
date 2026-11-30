@@ -43,6 +43,10 @@ const (
 
 // serveOnebotEvent 消息分发函数。该函数将所有的传入参数，全部转换为array模式
 func (p *PlatformAdapterOnebot) serveOnebotEvent(ep *evsocket.EventPayload) {
+	if !p.isCurrentKws(ep.Kws) {
+		p.logger.Debugf("丢弃旧会话事件 - Session: %s", ep.SocketUUID)
+		return
+	}
 	p.logger.Debugf("Message event - User: %s - Message: %s", ep.Kws.GetStringAttribute("user_id"), string(ep.Data))
 	if !gjson.ValidBytes(ep.Data) {
 		return

@@ -273,6 +273,10 @@ type Dice struct {
 	outputStyleMu    sync.RWMutex
 	outputStyleAudit outputStyleAuditBuffer
 
+	// saveMu 串行化整包保存，避免多个账号同时连接/断开时并发写
+	// serve.yaml/advanced.yaml 互相覆盖。
+	saveMu sync.Mutex
+
 	AttrsManager *AttrsManager `json:"-" yaml:"-"`
 
 	Config Config `json:"-" yaml:"-"`
@@ -1076,7 +1080,9 @@ func CrashLog() {
 		text := fmt.Sprintf("报错: %v\n堆栈: %v", r, string(debug.Stack()))
 		now := time.Now()
 		_ = os.WriteFile(fmt.Sprintf("崩溃日志_%s.txt", now.Format("20060201_150405")), []byte(text), 0o644)
-		panic(r)
+		// 适配器协程里的 panic 只应终止该账号的连接，不能重新 panic
+		// 带走整个进程；状态由适配器/调用方自行回写。
+		logger.M().Errorf("适配器协程异常: %s", text)
 	}
 }
 

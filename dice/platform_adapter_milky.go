@@ -35,6 +35,7 @@ type PlatformAdapterMilky struct {
 	MilkyProcess      *procs.Process  `json:"-" yaml:"-"`
 	BuiltInLoginState MilkyLoginState `json:"loginState" yaml:"-"`
 	QrCodeData        []byte          `json:"-"                          yaml:"-"`
+	milkyRebootTimes  int             `json:"-" yaml:"-"` // 内置进程异常退出后的自动重启次数
 }
 
 type MilkyLoginState int64
@@ -144,14 +145,20 @@ func (pa *PlatformAdapterMilky) GetGroupInfoAsync(groupID string) {
 
 func (pa *PlatformAdapterMilky) Serve() int {
 	log := zap.S().Named(logger.LogKeyAdapter)
+
+	restGateway := strings.TrimSpace(pa.RestGateway)
+	wsGateway := strings.TrimSpace(pa.WsGateway)
+	if restGateway == "" || wsGateway == "" {
+		log.Error("Milky 连接地址为空，已拒绝连接")
+		if pa.EndPoint != nil {
+			pa.EndPoint.State = 3
+		}
+		return 1
+	}
+	pa.RestGateway = strings.TrimRight(restGateway, "/")
+	pa.WsGateway = strings.TrimRight(wsGateway, "/")
 	pa.EndPoint.State = 2 // 设置状态为连接中
 
-	if pa.RestGateway[len(pa.RestGateway)-1] == '/' {
-		pa.RestGateway = pa.RestGateway[:len(pa.RestGateway)-1] // 去掉末尾的斜杠
-	}
-	if pa.WsGateway[len(pa.WsGateway)-1] == '/' {
-		pa.WsGateway = pa.WsGateway[:len(pa.WsGateway)-1]
-	}
 	session, err := milky.New(pa.WsGateway, pa.RestGateway, pa.Token, log.Named(logger.LogKeyAdapter))
 	if err != nil {
 		log.Errorf("Milky SDK initialization failed: %v", err)

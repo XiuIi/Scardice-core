@@ -17,6 +17,9 @@ import (
 )
 
 func storyGetInfo(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
 	info, err := service.LogGetInfo(myDice.DBOperator)
 	if err != nil {
 		myDice.Logger.Error("storyGetInfo", err)
@@ -111,13 +114,24 @@ func storyDelLog(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
 	}
-	v := &model.LogInfo{}
-	err := c.Bind(&v)
-	if err != nil {
-		myDice.Logger.Error("storyDelLog", err)
-		return c.JSON(http.StatusInternalServerError, err)
+	// 前端 DELETE 用 query 传参；保留 JSON body 作为 API 兼容入口。
+	groupID := strings.TrimSpace(c.QueryParam("groupId"))
+	name := strings.TrimSpace(c.QueryParam("name"))
+	if groupID == "" || name == "" {
+		var v model.LogInfo
+		if err := c.Bind(&v); err == nil {
+			if groupID == "" {
+				groupID = strings.TrimSpace(v.GroupID)
+			}
+			if name == "" {
+				name = strings.TrimSpace(v.Name)
+			}
+		}
 	}
-	err = service.LogDelete(myDice.DBOperator, v.GroupID, v.Name)
+	if groupID == "" || name == "" {
+		return c.JSON(http.StatusBadRequest, false)
+	}
+	err := service.LogDelete(myDice.DBOperator, groupID, name)
 	if err != nil {
 		if errors.Is(err, service.ErrLogNotFound) {
 			return c.JSON(http.StatusNotFound, false)

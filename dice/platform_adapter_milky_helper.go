@@ -332,6 +332,8 @@ func ServeMilkyBuiltIn(d *Dice, ep *EndPointInfo) {
 				d.LastUpdatedTime = time.Now().Unix()
 				d.Save(false)
 				BuiltinMilkyClientKill(d, ep)
+			} else {
+				conn.milkyRebootTimes = 0
 			}
 		}
 	}
@@ -545,10 +547,33 @@ func ServeMilkyBuiltIn(d *Dice, ep *EndPointInfo) {
 
 		if errRun != nil {
 			log.Info("Milky 进程异常退出: ", errRun)
-			// Maybe some state change here
 		} else {
 			log.Info("Milky 进程退出")
 		}
+
+		// 已登录状态下进程意外退出：和 Lagrange 内置模式一样做有限次自动重启；
+		// 用户主动禁用或二维码登录未完成时只回写真实状态，不自动拉起。
+		if ep.Enable && pa.BuiltInLoginState == MilkyLoginStateQRConnected && pa.milkyRebootTimes < 5 {
+			pa.milkyRebootTimes++
+			pa.MilkyProcess = nil
+			ep.State = 2
+			d.LastUpdatedTime = time.Now().Unix()
+			d.Save(false)
+			log.Infof("Milky 进程退出，5 秒后尝试重启（第 %d/5 次）", pa.milkyRebootTimes)
+			time.Sleep(5 * time.Second)
+			if ep.Enable {
+				go ServeMilkyBuiltIn(d, ep)
+			}
+			return
+		}
+
+		if errRun != nil {
+			ep.State = 3
+		} else {
+			ep.State = 0
+		}
+		d.LastUpdatedTime = time.Now().Unix()
+		d.Save(false)
 	}
 
 	go run()

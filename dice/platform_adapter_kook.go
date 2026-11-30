@@ -650,6 +650,20 @@ func (pa *PlatformAdapterKook) setSession(session *kook.Session) {
 	pa.clearPermissionCaches()
 }
 
+// setSessionIfCurrent 只在 Serve 的代次仍有效时写入会话。
+// 旧 Serve 在 kook.New 返回后不能覆盖新 Serve 刚建立的会话。
+func (pa *PlatformAdapterKook) setSessionIfCurrent(session *kook.Session, serveToken uint64) bool {
+	pa.sessionMu.Lock()
+	if !pa.serving || pa.serveToken != serveToken {
+		pa.sessionMu.Unlock()
+		return false
+	}
+	pa.IntentSession = session
+	pa.sessionMu.Unlock()
+	pa.clearPermissionCaches()
+	return true
+}
+
 func (pa *PlatformAdapterKook) clearPermissionCaches() {
 	pa.adminCacheMu.Lock()
 	pa.adminCache = nil
@@ -1484,7 +1498,11 @@ func (pa *PlatformAdapterKook) Serve() (ret int) {
 	// 先取账号身份，再 Open。KOOK 的 REST UserMe 不依赖 WebSocket；
 	// 这样 Open 刚开始推送事件时，EndPoint.UserID 已经是可用的，
 	// 不会出现“能回复但自我 @ 识别使用空 UserID”的窗口。
-	pa.setSession(s)
+	if !pa.setSessionIfCurrent(s, serveToken) {
+		// 旧代次的 Serve 不能覆盖新会话；只关掉自己创建的 session。
+		pa.closeKookSessionAsync(s)
+		return 0
+	}
 	if enabled, _, _, _ := pa.endpointSnapshot(); !enabled || !pa.isServingSessionToken(s, serveToken) {
 		// 启动期间被禁用/重登：不要继续拉连接或覆盖端点状态。
 		pa.abortServeSession(s)

@@ -2,10 +2,13 @@
 package dice
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 func TestCleanupStaleBackupTempFiles(t *testing.T) {
@@ -36,6 +39,102 @@ func TestCleanupStaleBackupTempFiles(t *testing.T) {
 	for _, path := range []string{freshPart, finalFile} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("%s should be kept, err = %v", path, err)
+		}
+	}
+}
+
+func TestBackupCleanRejectsNonPositiveKeepCount(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(BackupDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", BackupDir, err)
+	}
+	backupName := "bak_261130_120000_r0_00000000.zip"
+	for _, name := range []string{backupName, "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(BackupDir, name), []byte("test"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s) error = %v", name, err)
+		}
+	}
+
+	dm := &DiceManager{BackupCleanStrategy: BackupCleanStrategyByCount, BackupCleanKeepCount: 0}
+	if err := dm.BackupClean(false); err == nil {
+		t.Fatal("BackupClean() should reject non-positive KeepCount")
+	}
+	for _, name := range []string{backupName, "notes.txt"} {
+		if _, err := os.Stat(filepath.Join(BackupDir, name)); err != nil {
+			t.Fatalf("%s should be kept, err = %v", name, err)
+		}
+	}
+}
+
+func TestBackupCleanOnlyDeletesBackupFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(BackupDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s) error = %v", BackupDir, err)
+	}
+	names := []string{
+		"bak_261130_120000_r0_00000000.zip",
+		"bak_261130_120001_r0_00000000.zip",
+		"notes.txt",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(BackupDir, name), []byte("test"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s) error = %v", name, err)
+		}
+	}
+
+	dm := &DiceManager{BackupCleanStrategy: BackupCleanStrategyByCount, BackupCleanKeepCount: 1}
+	if err := dm.BackupClean(false); err != nil {
+		t.Fatalf("BackupClean() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(BackupDir, "notes.txt")); err != nil {
+		t.Fatalf("non-backup file should be kept, err = %v", err)
+	}
+}
+
+func TestBackupIncludesDatabaseSnapshot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("data", 0o755); err != nil {
+		t.Fatalf("MkdirAll(data) error = %v", err)
+	}
+	mockDB, err := newMockDatabaseOperator(filepath.Join("data", "source.db"))
+	if err != nil {
+		t.Fatalf("newMockDatabaseOperator() error = %v", err)
+	}
+	t.Cleanup(mockDB.Close)
+	if err := mockDB.db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").Error; err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if err := mockDB.db.Exec("INSERT INTO t (v) VALUES (?)", "snapshot").Error; err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	dm := &DiceManager{}
+	d := &Dice{
+		BaseConfig: BaseConfig{DataDir: "data", Name: "test"},
+		DBOperator: mockDB,
+		ImSession:  &IMSession{},
+		Logger:     zap.NewNop().Sugar(),
+	}
+	d.Parent = dm
+	dm.Dice = []*Dice{d}
+
+	path, err := dm.Backup(BackupSelectionBasic, false)
+	if err != nil {
+		t.Fatalf("Backup() error = %v", err)
+	}
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatalf("zip.OpenReader() error = %v", err)
+	}
+	defer zr.Close()
+
+	found := map[string]bool{}
+	for _, f := range zr.File {
+		found[f.Name] = true
+	}
+	for _, want := range []string{"data/data.db", "data/data-logs.db"} {
+		if !found[want] {
+			t.Fatalf("backup missing %s, entries=%v", want, found)
 		}
 	}
 }

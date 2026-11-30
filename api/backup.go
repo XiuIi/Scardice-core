@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/robfig/cron/v3"
 
 	"Scardice-core/dice"
 	"Scardice-core/utils/crypto"
@@ -38,7 +39,7 @@ func backupGetList(c echo.Context) error {
 
 	reFn := regexp.MustCompile(`^(bak_\d{6}_\d{6}(?:_auto)?_r([0-9a-f]+))_([0-9a-f]{8})\.zip$`)
 
-	var items []*backupFileItem
+	items := make([]*backupFileItem, 0)
 	_ = filepath.Walk(dice.BackupDir, func(path string, info fs.FileInfo, err error) error {
 		// 单个文件/子目录不可读时跳过，不能让整个列表遍历中止。
 		if err != nil || info == nil {
@@ -203,6 +204,9 @@ type backupConfig struct {
 }
 
 func backupConfigGet(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
 	bc := backupConfig{}
 	bc.AutoBackupEnable = dm.AutoBackupEnable
 	bc.AutoBackupTime = dm.AutoBackupTime
@@ -231,29 +235,56 @@ func backupConfigSave(c echo.Context) error {
 		return c.String(430, "")
 	}
 
-	dm.AutoBackupEnable = v.AutoBackupEnable
-	dm.AutoBackupTime = v.AutoBackupTime
-	dm.AutoBackupSelection = dice.BackupSelection(v.AutoBackupSelection)
-
-	if int(dice.BackupCleanStrategyDisabled) <= v.BackupCleanStrategy && v.BackupCleanStrategy <= int(dice.BackupCleanStrategyByTime) {
-		dm.BackupCleanStrategy = dice.BackupCleanStrategy(v.BackupCleanStrategy)
-		if dm.BackupCleanStrategy == dice.BackupCleanStrategyByCount && v.BackupCleanKeepCount > 0 {
-			dm.BackupCleanKeepCount = v.BackupCleanKeepCount
+	// 先完整校验，再写 dm，避免保存到一半留下非法清理配置。
+	autoBackupTime := strings.TrimSpace(v.AutoBackupTime)
+	if v.AutoBackupEnable {
+		if autoBackupTime == "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "自动备份间隔不能为空"})
 		}
-		if dm.BackupCleanStrategy == dice.BackupCleanStrategyByTime && len(v.BackupCleanKeepDur) > 0 {
-			if dur, err := time.ParseDuration(v.BackupCleanKeepDur); err == nil {
-				dm.BackupCleanKeepDur = dur
-			} else {
-				myDice.Logger.Errorf("设定的自动清理保留时间有误: %q %v", v.BackupCleanKeepDur, err)
-			}
-		}
-		if v.BackupCleanTrigger > 0 {
-			dm.BackupCleanTrigger = dice.BackupCleanTrigger(v.BackupCleanTrigger)
-			if dm.BackupCleanTrigger&dice.BackupCleanTriggerCron > 0 {
-				dm.BackupCleanCron = v.BackupCleanCron
-			}
+		if _, err := cron.ParseStandard(autoBackupTime); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "自动备份间隔不是合法的 cron 表达式"})
 		}
 	}
+
+	cleanStrategy := dice.BackupCleanStrategy(v.BackupCleanStrategy)
+	cleanKeepCount := dm.BackupCleanKeepCount
+	cleanKeepDur := dm.BackupCleanKeepDur
+	cleanTrigger := dice.BackupCleanTrigger(v.BackupCleanTrigger)
+	cleanCron := strings.TrimSpace(v.BackupCleanCron)
+
+	if cleanStrategy < dice.BackupCleanStrategyDisabled || cleanStrategy > dice.BackupCleanStrategyByTime {
+		cleanStrategy = dice.BackupCleanStrategyDisabled
+	}
+	switch cleanStrategy {
+	case dice.BackupCleanStrategyByCount:
+		if v.BackupCleanKeepCount <= 0 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "保留数量必须大于 0"})
+		}
+		cleanKeepCount = v.BackupCleanKeepCount
+	case dice.BackupCleanStrategyByTime:
+		dur, err := time.ParseDuration(strings.TrimSpace(v.BackupCleanKeepDur))
+		if err != nil || dur <= 0 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "保留时间必须大于 0，例如 168h"})
+		}
+		cleanKeepDur = dur
+	}
+	if cleanTrigger&dice.BackupCleanTriggerCron > 0 {
+		if cleanCron == "" {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "定时清理的 cron 表达式不能为空"})
+		}
+		if _, err := cron.ParseStandard(cleanCron); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "定时清理的 cron 表达式不合法"})
+		}
+	}
+
+	dm.AutoBackupEnable = v.AutoBackupEnable
+	dm.AutoBackupTime = autoBackupTime
+	dm.AutoBackupSelection = dice.BackupSelection(v.AutoBackupSelection)
+	dm.BackupCleanStrategy = cleanStrategy
+	dm.BackupCleanKeepCount = cleanKeepCount
+	dm.BackupCleanKeepDur = cleanKeepDur
+	dm.BackupCleanTrigger = cleanTrigger
+	dm.BackupCleanCron = cleanCron
 
 	dm.ResetAutoBackup()
 	dm.ResetBackupClean()

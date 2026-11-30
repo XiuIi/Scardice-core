@@ -1029,7 +1029,7 @@ func (d *Dice) JsInit() {
 			}
 		})
 		_ = seal.Set("getEndPoints", func() []*EndPointInfo {
-			src := d.ImSession.EndPoints
+			src := d.ImSession.EndPointsRawSnapshot()
 			dst := make([]*EndPointInfo, len(src))
 			copy(dst, src)
 			return dst

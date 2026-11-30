@@ -103,7 +103,7 @@ func banMapAddOne(c echo.Context) error {
 
 		prefix := strings.Split(v.ID, ":")[0]
 		platform := strings.Replace(prefix, "-Group", "", 1)
-		for _, i := range myDice.ImSession.EndPoints {
+		for _, i := range myDice.ImSession.EndPointsRawSnapshot() {
 			if i.Platform == platform && i.Enable {
 				v2 := (&myDice.Config).BanList.AddScoreBase(v.ID, score, "余烬后台", reason, &dice.MsgContext{Dice: myDice, EndPoint: i})
 				if v2 != nil {

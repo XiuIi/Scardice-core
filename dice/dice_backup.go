@@ -8,12 +8,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/alexmullins/zip"
+	"gorm.io/gorm"
 
 	"Scardice-core/dice/service"
 	"Scardice-core/logger"
@@ -23,6 +25,9 @@ import (
 )
 
 const BackupDir = "./backups"
+
+// backupFileNameRe 只匹配本程序生成的备份名；清理时不能误删用户放进 backups 的其它文件。
+var backupFileNameRe = regexp.MustCompile(`^bak_\d{6}_\d{6}(?:_auto)?_r[0-9a-f]+_[0-9a-f]{8}\.zip$`)
 
 // BackupTempSuffix 备份打包期间使用的临时文件后缀。
 // 只有在 zip 完整写入并关闭后才会改名为正式文件名，列表与清理逻辑会忽略该后缀。
@@ -118,6 +123,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 
 	dm.BeginBackupProgress("正在准备备份数据")
 	completed := false
+	var criticalErr error
 	progressErr := ""
 	defer func() {
 		if completed {
@@ -185,7 +191,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 	}
 
 	stageLabel := "正在备份基础配置"
-	backup := func(d *Dice, fn string) {
+	backup := func(d *Dice, fn string, zipName ...string) {
 		file, err := os.Open(fn)
 		if err != nil {
 			// session.token 不存在是正常情况，静默跳过，不要写入空条目
@@ -202,7 +208,11 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 
 		dm.UpdateBackupProgress("packing", stageLabel, "", copiedFiles, copiedBytes)
 
-		h := &zip.FileHeader{Name: fn, Method: zip.Deflate, Flags: 0x800}
+		headerName := fn
+		if len(zipName) > 0 && zipName[0] != "" {
+			headerName = zipName[0]
+		}
+		h := &zip.FileHeader{Name: headerName, Method: zip.Deflate, Flags: 0x800}
 		fileWriter, err := writer.CreateHeader(h)
 		if err != nil {
 			if d != nil {
@@ -317,25 +327,31 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		}
 
 		stageLabel = "正在备份用户数据"
-		err := service.FlushWAL(d.DBOperator.GetDataDB(constant.WRITE))
-		if err != nil {
-			d.Logger.Errorf("备份时data数据库flush出错 错误为:%v", err.Error())
-		} else {
-			backup(d, filepath.Join(dataDir, "data.db"))
-		}
-		err = service.FlushWAL(d.DBOperator.GetLogDB(constant.WRITE))
-		if err != nil {
-			d.Logger.Errorf("备份时logs数据库flush出错 错误为:%v", err.Error())
-		} else {
-			backup(d, filepath.Join(dataDir, "data-logs.db"))
-		}
-		if d.CensorManager != nil && d.CensorManager.DB != nil {
-			err = service.FlushWAL(d.DBOperator.GetCensorDB(constant.WRITE))
-			if err != nil {
-				d.Logger.Errorf("备份时censor数据库flush出错 %v", err.Error())
-			} else {
-				backup(d, filepath.Join(dataDir, "data-censor.db"))
+		backupDB := func(dbName string, db *gorm.DB) {
+			if db == nil {
+				return
 			}
+			tmpPath := filepath.Join(dataDir, fmt.Sprintf(".backup-%s-%d-%d.db", dbName, os.Getpid(), time.Now().UnixNano()))
+			absTmpPath, err := filepath.Abs(tmpPath)
+			if err != nil {
+				criticalErr = fmt.Errorf("备份 %s 失败: %w", dbName, err)
+				d.Logger.Errorf("备份 %s 失败: %v", dbName, err)
+				return
+			}
+			_ = os.Remove(absTmpPath)
+			if err := service.BackupDatabase(db, absTmpPath); err != nil {
+				criticalErr = fmt.Errorf("备份 %s 失败: %w", dbName, err)
+				d.Logger.Errorf("备份 %s 失败: %v", dbName, err)
+				_ = os.Remove(absTmpPath)
+				return
+			}
+			backup(d, absTmpPath, filepath.Join(dataDir, dbName))
+			_ = os.Remove(absTmpPath)
+		}
+		backupDB("data.db", d.DBOperator.GetDataDB(constant.WRITE))
+		backupDB("data-logs.db", d.DBOperator.GetLogDB(constant.WRITE))
+		if d.CensorManager != nil && d.CensorManager.DB != nil {
+			backupDB("data-censor.db", d.DBOperator.GetCensorDB(constant.WRITE))
 		}
 
 		stageLabel = "正在备份文案模板"
@@ -365,7 +381,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		})
 
 		stageLabel = "正在备份账号配置"
-		for _, i := range d.ImSession.EndPoints {
+		for _, i := range d.ImSession.EndPointsRawSnapshot() {
 			if i.Platform == "QQ" {
 				if pa, ok := i.Adapter.(*PlatformAdapterGocq); ok && pa.UseInPackClient {
 					workDir := i.RelWorkDir
@@ -416,6 +432,11 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 				return nil
 			})
 		}
+	}
+
+	if criticalErr != nil {
+		progressErr = criticalErr.Error()
+		return "", criticalErr
 	}
 
 	// 写入文件信息
@@ -473,6 +494,12 @@ func (dm *DiceManager) BackupClean(fromAuto bool) (err error) {
 	if dm.BackupCleanStrategy == BackupCleanStrategyDisabled {
 		return nil
 	}
+	if dm.BackupCleanStrategy == BackupCleanStrategyByCount && dm.BackupCleanKeepCount <= 0 {
+		return errors.New("保留数量必须大于 0，已跳过清理以保护现有备份")
+	}
+	if dm.BackupCleanStrategy == BackupCleanStrategyByTime && dm.BackupCleanKeepDur <= 0 {
+		return errors.New("保留时间必须大于 0，已跳过清理以保护现有备份")
+	}
 
 	if fromAuto && (dm.BackupCleanTrigger&BackupCleanTriggerRotate == 0) {
 		return nil
@@ -502,6 +529,10 @@ func (dm *DiceManager) BackupClean(fromAuto bool) (err error) {
 		}
 		// 正在打包的临时文件不参与保留数量/时间统计
 		if strings.HasSuffix(f.Name(), BackupTempSuffix) {
+			continue
+		}
+		// 只清理本程序生成的备份，避免误删用户放进 backups 的其它文件。
+		if !backupFileNameRe.MatchString(f.Name()) {
 			continue
 		}
 		if fi, err := f.Info(); err == nil {

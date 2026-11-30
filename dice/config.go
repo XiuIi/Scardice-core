@@ -2758,6 +2758,9 @@ func (d *Dice) ApplyExtDefaultSettings() {
 }
 
 func (d *Dice) Save(isAuto bool) {
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+
 	d.ImSession.RefreshEndPointsSnapshot()
 	saveStartTime := time.Now()
 

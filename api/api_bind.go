@@ -195,8 +195,8 @@ func forceStop(c echo.Context) error {
 
 		// 清理gocqhttp
 		for _, i := range diceManager.Dice {
-			if i.ImSession != nil && i.ImSession.EndPoints != nil {
-				for _, j := range i.ImSession.EndPoints {
+			if i.ImSession != nil {
+				for _, j := range i.ImSession.EndPointsRawSnapshot() {
 					dice.BuiltinQQServeProcessKill(i, j)
 				}
 			}

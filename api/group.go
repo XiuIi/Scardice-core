@@ -112,6 +112,9 @@ func groupLocalDataDiceIDs(group *dice.GroupInfo) ([]string, []string) {
 }
 
 func groupList(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
 	var items []*dice.GroupInfo
 	// Pinenutn: Range模板 ServiceAtNew重构代码
 	myDice.ImSession.ServiceAtNew.Range(func(groupID string, item *dice.GroupInfo) bool {
@@ -162,7 +165,7 @@ func groupSetOne(c echo.Context) error {
 	if err == nil {
 		_, exists := myDice.ImSession.ServiceAtNew.Load(v.GroupID)
 		if exists {
-			for _, ep := range myDice.ImSession.EndPoints {
+			for _, ep := range myDice.ImSession.EndPointsRawSnapshot() {
 				// if ep.UserId == v.DiceId {
 				ctx := &dice.MsgContext{Dice: myDice, EndPoint: ep, Session: myDice.ImSession}
 				if v.Active {
@@ -307,7 +310,7 @@ func groupQuit(c echo.Context) error {
 		return c.String(430, "")
 	}
 
-	for _, ep := range myDice.ImSession.EndPoints {
+	for _, ep := range myDice.ImSession.EndPointsRawSnapshot() {
 		if ep.UserID != v.DiceID {
 			continue
 		}

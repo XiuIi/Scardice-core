@@ -172,11 +172,14 @@ func serverRed(d *Dice, ep *EndPointInfo, conn *PlatformAdapterRed) {
 	d.Save(false)
 	waitTimes := 0
 
-	for {
+	for ep.Enable && conn.DiceServing {
 		// 骰子开始连接
 		d.Logger.Infof("开始连接 red 服务，帐号 <%s>(%s)，重试计数[%d/%d]", ep.Nickname, ep.UserID, waitTimes, 5)
 		ret := ep.Adapter.Serve()
 
+		if !ep.Enable || !conn.DiceServing {
+			break
+		}
 		if ret == 0 {
 			break
 		}
@@ -207,26 +210,37 @@ func serverSatori(d *Dice, ep *EndPointInfo, conn *PlatformAdapterSatori) {
 	d.Save(false)
 	waitTimes := 0
 
-	for ep.State == 2 {
-		// 骰子开始连接
-		d.Logger.Infof("开始连接 satori 服务，帐号 <%s>(%s)，重试计数[%d/%d]", ep.Nickname, ep.UserID, waitTimes, 5)
+	// Satori 的 Serve 在连接成功后会阻塞到连接断开。之前用
+	// `for ep.State == 2` 作为循环条件，成功断开返回 0 时会直接 break，
+	// 首连失败又会被 Serve 写成 State=3 而退出，导致 Satori 只会尝试一次。
+	// 这里改成显式重试：只要用户仍启用，就按递增退避一直重连。
+	for ep.Enable && conn.DiceServing {
+		d.Logger.Infof("开始连接 satori 服务，帐号 <%s>(%s)，重试计数[%d]", ep.Nickname, ep.UserID, waitTimes)
 		ret := ep.Adapter.Serve()
 
+		if !ep.Enable || !conn.DiceServing {
+			break
+		}
+
 		if ret == 0 {
-			break
+			// 曾经连上后断开：保留端点启用语义，重新进入连接中。
+			waitTimes = 0
+		} else {
+			waitTimes++
 		}
 
-		waitTimes += 1
-		if waitTimes > 5 {
-			d.Logger.Infof("satori 连接重试次数过多，先行中断: <%s>(%s)", ep.Nickname, ep.UserID)
-			conn.DiceServing = false
-			ep.State = StateDisconnected
-			d.LastUpdatedTime = time.Now().Unix()
-			d.Save(false)
-			break
-		}
+		ep.State = StateConnecting
+		d.LastUpdatedTime = time.Now().Unix()
+		d.Save(false)
 
-		time.Sleep(15 * time.Second)
+		wait := onebotRetryDelay(uint(waitTimes + 1))
+		d.Logger.Infof("satori 连接结束，%v 后重试: <%s>(%s)", wait, ep.Nickname, ep.UserID)
+		for slept := time.Duration(0); slept < wait; slept += time.Second {
+			if !ep.Enable || !conn.DiceServing {
+				break
+			}
+			time.Sleep(time.Second)
+		}
 	}
 }
 
