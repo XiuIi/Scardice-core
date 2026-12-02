@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	milky "github.com/Szzrain/Milky-go-sdk"
@@ -24,7 +25,7 @@ import (
 
 type PlatformAdapterMilky struct {
 	EndPoint            *EndPointInfo  `json:"-"                     yaml:"-"`
-	IntentSession       *milky.Session `json:"-"                     yaml:"-"`
+	intentSession       *milky.Session `json:"-"                     yaml:"-"`
 	WsGateway           string         `json:"ws_gateway"            yaml:"ws_gateway"`
 	RestGateway         string         `json:"rest_gateway"          yaml:"rest_gateway"`
 	Token               string         `json:"-"                     yaml:"token"`
@@ -36,6 +37,49 @@ type PlatformAdapterMilky struct {
 	BuiltInLoginState MilkyLoginState `json:"loginState" yaml:"-"`
 	QrCodeData        []byte          `json:"-"                          yaml:"-"`
 	milkyRebootTimes  int             `json:"-" yaml:"-"` // 内置进程异常退出后的自动重启次数
+
+	milkyMu           sync.Mutex
+	milkySessionToken uint64
+	serveMu           sync.Mutex
+	serveRunning      bool
+}
+
+func (pa *PlatformAdapterMilky) milkySession() *milky.Session {
+	if pa == nil {
+		return nil
+	}
+	pa.milkyMu.Lock()
+	defer pa.milkyMu.Unlock()
+	return pa.intentSession
+}
+
+func (pa *PlatformAdapterMilky) replaceMilkySession(s *milky.Session) uint64 {
+	pa.milkyMu.Lock()
+	defer pa.milkyMu.Unlock()
+	pa.intentSession = s
+	pa.milkySessionToken++
+	return pa.milkySessionToken
+}
+
+func (pa *PlatformAdapterMilky) milkySessionTokenIs(token uint64) bool {
+	if pa == nil {
+		return false
+	}
+	pa.milkyMu.Lock()
+	defer pa.milkyMu.Unlock()
+	return token != 0 && pa.milkySessionToken == token
+}
+
+// clearMilkySession 仅当 token 仍是当前值时才清空，避免旧会话退出时误清新会话。
+func (pa *PlatformAdapterMilky) clearMilkySession(token uint64) *milky.Session {
+	pa.milkyMu.Lock()
+	defer pa.milkyMu.Unlock()
+	if token != 0 && pa.milkySessionToken != token {
+		return nil
+	}
+	old := pa.intentSession
+	pa.intentSession = nil
+	return old
 }
 
 type MilkyLoginState int64
@@ -64,7 +108,13 @@ func (pa *PlatformAdapterMilky) SendSegmentToGroup(ctx *MsgContext, groupID stri
 		log.Warnf("Skipping Milky group message to %s: no supported message elements", groupID)
 		return
 	}
-	ret, err := pa.IntentSession.SendGroupMessage(id, &elements)
+	ret, err := func() (*milky.MessageRet, error) {
+		session := pa.milkySession()
+		if session == nil {
+			return nil, errors.New("milky session unavailable")
+		}
+		return session.SendGroupMessage(id, &elements)
+	}()
 	if err != nil {
 		log.Errorf("Failed to send group message to %s: %v", groupID, err)
 		return
@@ -94,7 +144,13 @@ func (pa *PlatformAdapterMilky) SendSegmentToPerson(ctx *MsgContext, userID stri
 		log.Warnf("Skipping Milky private message to %s: no supported message elements", userID)
 		return
 	}
-	ret, err := pa.IntentSession.SendPrivateMessage(id, &elements)
+	ret, err := func() (*milky.MessageRet, error) {
+		session := pa.milkySession()
+		if session == nil {
+			return nil, errors.New("milky session unavailable")
+		}
+		return session.SendPrivateMessage(id, &elements)
+	}()
 	if err != nil {
 		log.Errorf("Failed to send private message to %s: %v", userID, err)
 		return
@@ -118,7 +174,12 @@ func (pa *PlatformAdapterMilky) GetGroupInfoAsync(groupID string) {
 		log.Errorf("Invalid group ID %s: %v", groupID, err)
 		return
 	}
-	groupInfoMilky, err := pa.IntentSession.GetGroupInfo(id, true)
+	session := pa.milkySession()
+	if session == nil {
+		log.Warnf("Milky 未连接，跳过获取群信息: %s", groupID)
+		return
+	}
+	groupInfoMilky, err := session.GetGroupInfo(id, true)
 	if err != nil {
 		log.Errorf("Failed to get group info for %s: %v", groupID, err)
 		return
@@ -132,15 +193,93 @@ func (pa *PlatformAdapterMilky) GetGroupInfoAsync(groupID string) {
 		Name: groupInfoMilky.Name,
 		time: time.Now().Unix(),
 	})
-	session := pa.EndPoint.Session
-	groupInfo, ok := session.ServiceAtNew.Load(groupID)
+	imSession := pa.EndPoint.Session
+	groupInfo, ok := imSession.ServiceAtNew.Load(groupID)
 	if ok {
 		if groupInfoMilky.Name != groupInfo.GroupName {
 			// 更新群名
 			groupInfo.GroupName = groupInfoMilky.Name
-			groupInfo.MarkDirty(session.Parent)
+			groupInfo.MarkDirty(imSession.Parent)
 		}
 	}
+}
+
+// recoverMilkyEvent 捕获 Milky SDK 回调中的 panic，避免单个异常事件带走进程。
+func recoverMilkyEvent(log *zap.SugaredLogger, name string) {
+	if r := recover(); r != nil {
+		log.Errorf("Milky %s 处理器异常: %v\n%s", name, r, debug.Stack())
+	}
+}
+
+// convertReceiveMessage 将 Milky 消息转换为内部 Message。
+// 临时会话/空消息返回 (nil, nil)；缺少群或好友信息等异常返回 error。
+func (pa *PlatformAdapterMilky) convertReceiveMessage(m *milky.ReceiveMessage) (*Message, error) {
+	if m == nil {
+		return nil, errors.New("nil milky message")
+	}
+	log := zap.S().Named(logger.LogKeyAdapter)
+	msg := &Message{
+		Platform: "QQ",
+		Time:     m.Time,
+		RawID:    m.MessageSeq,
+		Sender: SenderBase{
+			UserID:  FormatDiceIDQQ(strconv.FormatInt(m.SenderId, 10)),
+			IsRobot: isQQBotUIN(m.SenderId),
+		},
+	}
+	switch m.MessageScene {
+	case "group":
+		if m.Group == nil || m.GroupMember == nil {
+			return nil, fmt.Errorf("group message without group info: %v", m)
+		}
+		msg.GroupID = FormatDiceIDQQGroup(strconv.FormatInt(m.Group.GroupId, 10))
+		msg.MessageType = "group"
+		msg.GroupName = m.Group.Name
+		msg.Sender.GroupRole = m.GroupMember.Role
+		msg.Sender.Nickname = m.GroupMember.Nickname
+	case "friend":
+		if m.Friend == nil {
+			return nil, fmt.Errorf("friend message without friend info: %v", m)
+		}
+		msg.MessageType = "private"
+		msg.Sender.Nickname = m.Friend.Nickname
+	default:
+		return nil, nil // 临时对话消息，不处理
+	}
+	for _, segment := range m.Segments {
+		switch seg := segment.(type) {
+		case *milky.TextElement:
+			log.Debugf(" Text: %s", seg.Text)
+			msg.Segment = append(msg.Segment, &message.TextElement{
+				Content: seg.Text,
+			})
+		case *milky.ImageElement:
+			log.Debugf(" Image: %s", seg.TempURL)
+			msg.Segment = append(msg.Segment, &message.ImageElement{
+				URL: seg.TempURL,
+			})
+		case *milky.AtElement:
+			log.Debugf(" At: %d", seg.UserID)
+			msg.Segment = append(msg.Segment, &message.AtElement{
+				Target:  strconv.FormatInt(seg.UserID, 10),
+				IsRobot: isQQBotUIN(seg.UserID),
+			})
+		case *milky.ReplyElement:
+			log.Debugf(" Reply to message ID: %d", seg.MessageSeq)
+			msg.Segment = append(msg.Segment, &message.ReplyElement{
+				ReplySeq: strconv.FormatInt(seg.MessageSeq, 10),
+			})
+		case *milky.ForwardElement:
+			forward := pa.loadMilkyForward(seg.ForwardID, 0)
+			msg.Segment = append(msg.Segment, forward)
+		default:
+			log.Debugf("Unknown segment type: %T", segment)
+		}
+	}
+	if len(msg.Segment) == 0 {
+		return nil, nil // 如果没有消息内容，忽略
+	}
+	return msg, nil
 }
 
 func (pa *PlatformAdapterMilky) Serve() int {
@@ -164,86 +303,66 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		log.Errorf("Milky SDK initialization failed: %v", err)
 		return 1
 	}
-	pa.IntentSession = session
+	oldSession := pa.milkySession()
+	token := pa.replaceMilkySession(session)
+	if oldSession != nil && oldSession != session {
+		_ = oldSession.CloseManually()
+	}
+	d := pa.EndPoint.Session.Parent
+	saveState := func() {
+		d.LastUpdatedTime = time.Now().Unix()
+		d.Save(false)
+	}
+	session.OnDisconnect = func(err error) {
+		if !pa.milkySessionTokenIs(token) {
+			return
+		}
+		pa.EndPoint.State = StateConnecting
+		if err != nil {
+			setEndpointLastError(pa.EndPoint, err.Error())
+		}
+		saveState()
+	}
+	session.OnReconnect = func() {
+		if !pa.milkySessionTokenIs(token) {
+			return
+		}
+		pa.EndPoint.State = StateConnected
+		setEndpointLastError(pa.EndPoint, "")
+		saveState()
+	}
+	session.OnReconnectFailed = func(err error) {
+		if !pa.milkySessionTokenIs(token) {
+			return
+		}
+		pa.EndPoint.State = StateConnecting
+		if err != nil {
+			setEndpointLastError(pa.EndPoint, err.Error())
+		}
+		saveState()
+	}
 	session.AddHandler(func(session2 *milky.Session, m *milky.ReceiveMessage) {
+		defer recoverMilkyEvent(log, "message")
 		if m == nil {
 			return
 		}
 		log.Debugf("Received message: Sender %d", m.SenderId)
-		msg := &Message{
-			Platform: "QQ",
-			Time:     m.Time,
-			RawID:    m.MessageSeq,
-			Sender: SenderBase{
-				UserID:  FormatDiceIDQQ(strconv.FormatInt(m.SenderId, 10)),
-				IsRobot: isQQBotUIN(m.SenderId),
-			},
-		}
-		if msg.Sender.UserID == pa.EndPoint.UserID {
+		if pa.EndPoint != nil && FormatDiceIDQQ(strconv.FormatInt(m.SenderId, 10)) == pa.EndPoint.UserID {
 			log.Debugf("Ignoring self message: %v", m)
 			return // 忽略自己的消息
 		}
-		switch m.MessageScene {
-		case "group":
-			if m.Group != nil || m.GroupMember != nil {
-				msg.GroupID = FormatDiceIDQQGroup(strconv.FormatInt(m.Group.GroupId, 10))
-				msg.MessageType = "group"
-				msg.GroupName = m.Group.Name
-				msg.Sender.GroupRole = m.GroupMember.Role
-				msg.Sender.Nickname = m.GroupMember.Nickname
-			} else {
-				log.Warnf("Received group message without group info: %v", m)
-				return // 无法处理的消息
-			}
-		case "friend":
-			if m.Friend != nil {
-				msg.MessageType = "private"
-				msg.Sender.Nickname = m.Friend.Nickname
-			} else {
-				log.Warnf("Received friend message without friend info: %v", m)
-				return // 无法处理的消息
-			}
-		default:
-			return // 临时对话消息，不处理
+		msg, err := pa.convertReceiveMessage(m)
+		if err != nil {
+			log.Warnf("Received Milky message that cannot be handled: %v", err)
+			return
 		}
-		if m.Segments != nil {
-			for _, segment := range m.Segments {
-				switch seg := segment.(type) {
-				case *milky.TextElement:
-					log.Debugf(" Text: %s", seg.Text)
-					msg.Segment = append(msg.Segment, &message.TextElement{
-						Content: seg.Text,
-					})
-				case *milky.ImageElement:
-					log.Debugf(" Image: %s", seg.TempURL)
-					msg.Segment = append(msg.Segment, &message.ImageElement{
-						URL: seg.TempURL,
-					})
-				case *milky.AtElement:
-					log.Debugf(" At: %d", seg.UserID)
-					msg.Segment = append(msg.Segment, &message.AtElement{
-						Target:  strconv.FormatInt(seg.UserID, 10),
-						IsRobot: isQQBotUIN(seg.UserID),
-					})
-				case *milky.ReplyElement:
-					log.Debugf(" Reply to message ID: %d", seg.MessageSeq)
-					msg.Segment = append(msg.Segment, &message.ReplyElement{
-						ReplySeq: strconv.FormatInt(seg.MessageSeq, 10),
-					})
-				case *milky.ForwardElement:
-					forward := pa.loadMilkyForward(seg.ForwardID, 0)
-					msg.Segment = append(msg.Segment, forward)
-				default:
-					log.Debugf("Unknown segment type: %T", segment)
-				}
-			}
-		}
-		if len(msg.Segment) == 0 {
-			return // 如果没有消息内容，忽略
+		if msg == nil {
+			return
 		}
 		pa.EndPoint.Session.ExecuteNew(pa.EndPoint, msg)
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.GroupNudge) {
+		defer recoverMilkyEvent(log, "group_nudge")
 		if m == nil {
 			return
 		}
@@ -264,6 +383,7 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		})
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.FriendNudge) {
+		defer recoverMilkyEvent(log, "friend_nudge")
 		if m == nil {
 			return
 		}
@@ -287,6 +407,7 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		pa.EndPoint.Session.OnPoke(CreateTempCtx(pa.EndPoint, msg), event)
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.GroupMemberDecrease) {
+		defer recoverMilkyEvent(log, "group_member_decrease")
 		if m == nil {
 			return
 		}
@@ -319,6 +440,10 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		}
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.GroupMemberIncrease) {
+		defer recoverMilkyEvent(log, "group_member_increase")
+		if m == nil {
+			return
+		}
 		ctx := &MsgContext{MessageType: "group", EndPoint: pa.EndPoint, Session: pa.EndPoint.Session, Dice: pa.EndPoint.Session.Parent}
 		inviterID := FormatDiceIDQQ(strconv.FormatInt(m.InvitorID, 10))
 		msg := &Message{
@@ -341,6 +466,7 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		}
 	})
 	session.AddHandler(func(session *milky.Session, m *milky.GroupMute) {
+		defer recoverMilkyEvent(log, "group_mute")
 		if m == nil {
 			return
 		}
@@ -359,12 +485,14 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		}
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.FriendRequest) {
+		defer recoverMilkyEvent(log, "friend_request")
 		if m != nil {
 			ctx := &MsgContext{MessageType: "private", EndPoint: pa.EndPoint, Session: pa.EndPoint.Session, Dice: pa.EndPoint.Session.Parent}
 			pa.handelFriendRequest(ctx, m)
 		}
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.GroupInvitation) {
+		defer recoverMilkyEvent(log, "group_invitation")
 		dm := pa.EndPoint.Session.Parent.Parent
 		if m == nil {
 			return
@@ -411,6 +539,7 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		pa.SetGroupAddRequest(m.GroupID, m.InvitationSeq, true)
 	})
 	session.AddHandler(func(session2 *milky.Session, m *milky.MessageRecall) {
+		defer recoverMilkyEvent(log, "message_recall")
 		if m == nil {
 			return
 		}
@@ -436,12 +565,14 @@ func (pa *PlatformAdapterMilky) Serve() int {
 		mctx := &MsgContext{Session: pa.EndPoint.Session, EndPoint: pa.EndPoint, Dice: pa.EndPoint.Session.Parent, MessageType: msg.MessageType}
 		pa.EndPoint.Session.OnMessageDeleted(mctx, msg)
 	})
-	d := pa.EndPoint.Session.Parent
-	err = pa.IntentSession.Open()
+	d = pa.EndPoint.Session.Parent
+	err = session.Open()
 	if err != nil {
 		log.Errorf("Failed to open Milky session: %v", err)
-		pa.EndPoint.State = 3 // 设置状态为连接失败
-		pa.EndPoint.Enable = false
+		setEndpointLastError(pa.EndPoint, err.Error())
+		if old := pa.clearMilkySession(token); old != nil {
+			_ = old.CloseManually()
+		}
 		d.LastUpdatedTime = time.Now().Unix()
 		d.Save(false)
 		return 1
@@ -450,9 +581,9 @@ func (pa *PlatformAdapterMilky) Serve() int {
 	if err != nil {
 		// 获取登录信息失败，视为连接失败
 		log.Errorf("Failed to get login info: %v", err)
-		_ = pa.IntentSession.Close()
-		pa.EndPoint.State = 3
-		pa.EndPoint.Enable = false
+		setEndpointLastError(pa.EndPoint, err.Error())
+		_ = session.CloseManually()
+		pa.clearMilkySession(token)
 		d.LastUpdatedTime = time.Now().Unix()
 		d.Save(false)
 		return 1
@@ -463,6 +594,7 @@ func (pa *PlatformAdapterMilky) Serve() int {
 	pa.EndPoint.Nickname = info.Nickname
 	pa.EndPoint.State = 1
 	pa.EndPoint.Enable = true
+	setEndpointLastError(pa.EndPoint, "")
 	d.LastUpdatedTime = time.Now().Unix()
 	d.Save(false)
 	return 0
@@ -493,13 +625,18 @@ func (pa *PlatformAdapterMilky) loadMilkyForward(forwardID string, depth int) *m
 		ret.LoadError = "forward nesting limit reached"
 		return ret
 	}
-	if pa == nil || pa.IntentSession == nil || forwardID == "" {
+	if pa == nil || forwardID == "" {
+		ret.LoadError = "Milky session or forward ID unavailable"
+		return ret
+	}
+	session := pa.milkySession()
+	if session == nil {
 		ret.LoadError = "Milky session or forward ID unavailable"
 		return ret
 	}
 	requestCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	raw, err := pa.IntentSession.Request("POST", milky.EndpointGetForwardedMessages, map[string]interface{}{"forward_id": forwardID}, milky.WithContext(requestCtx))
+	raw, err := session.Request("POST", milky.EndpointGetForwardedMessages, map[string]interface{}{"forward_id": forwardID}, milky.WithContext(requestCtx))
 	if err != nil {
 		ret.LoadError = err.Error()
 		return ret
@@ -553,15 +690,20 @@ func (pa *PlatformAdapterMilky) loadMilkyForward(forwardID string, depth int) *m
 
 func (pa *PlatformAdapterMilky) SetGroupAddRequest(groupId int64, invitationSeq int64, approve bool) {
 	log := zap.S().Named(logger.LogKeyAdapter)
+	session := pa.milkySession()
+	if session == nil {
+		log.Warn("Milky 未连接，跳过处理群邀请")
+		return
+	}
 	if approve {
-		err := pa.IntentSession.AcceptGroupInvitation(groupId, invitationSeq)
+		err := session.AcceptGroupInvitation(groupId, invitationSeq)
 		if err != nil {
 			log.Errorf("Failed to accept group invitation: %v", err)
 			return
 		}
 	} else {
 		// 拒绝加群邀请
-		err := pa.IntentSession.RejectGroupInvitation(groupId, invitationSeq)
+		err := session.RejectGroupInvitation(groupId, invitationSeq)
 		if err != nil {
 			log.Errorf("Failed to refuse group invitation: %v", err)
 			return
@@ -724,16 +866,21 @@ func checkMilkyFriendAddVerify(comment string, toMatch string) bool {
 
 func (pa *PlatformAdapterMilky) SetFriendAddRequest(initiatorUid string, approve bool, reason string) {
 	log := zap.S().Named(logger.LogKeyAdapter)
+	session := pa.milkySession()
+	if session == nil {
+		log.Warn("Milky 未连接，跳过处理好友请求")
+		return
+	}
 	if approve {
 		// 同意好友请求，目前都是 unfiltered 的
-		err := pa.IntentSession.AcceptFriendRequest(initiatorUid, false)
+		err := session.AcceptFriendRequest(initiatorUid, false)
 		if err != nil {
 			log.Errorf("Failed to accept friend request: %v", err)
 			return
 		}
 	} else {
 		// 拒绝好友请求
-		err := pa.IntentSession.RejectFriendRequest(initiatorUid, false, reason)
+		err := session.RejectFriendRequest(initiatorUid, false, reason)
 		if err != nil {
 			log.Errorf("Failed to refuse friend request: %v", err)
 			return
@@ -741,33 +888,28 @@ func (pa *PlatformAdapterMilky) SetFriendAddRequest(initiatorUid string, approve
 	}
 }
 
+func (pa *PlatformAdapterMilky) startServe() {
+	startAdapterServeLoop(pa.EndPoint, &pa.serveMu, &pa.serveRunning, "Milky", pa.Serve)
+}
+
 func (pa *PlatformAdapterMilky) DoRelogin() bool {
 	log := zap.S().Named(logger.LogKeyAdapter)
-	pa.EndPoint.State = 2
-	// 分离
 	if pa.BuiltInMode == "" {
-		if pa.IntentSession == nil {
-			success := pa.Serve()
-			return success == 0
-		}
-		_ = pa.IntentSession.Close()
-		err := pa.IntentSession.Open()
-		if err != nil {
-			log.Errorf("Milky Connect Error:%s", err.Error())
-			pa.EndPoint.State = 0
-			return false
-		}
-		pa.EndPoint.State = 1
 		pa.EndPoint.Enable = true
-		d := pa.EndPoint.Session.Parent
-		d.LastUpdatedTime = time.Now().Unix()
-		d.Save(false)
+		pa.EndPoint.State = StateConnecting
+		if session := pa.milkySession(); session != nil {
+			_ = session.CloseManually()
+			pa.clearMilkySession(0)
+		}
+		log.Infof("正在重新连接 Milky 服务……")
+		pa.startServe()
 		return true
 	}
 	// 内置
 	// 先断开连接
-	if pa.IntentSession != nil {
-		_ = pa.IntentSession.Close()
+	if session := pa.milkySession(); session != nil {
+		_ = session.CloseManually()
+		pa.clearMilkySession(0)
 	}
 	// kill
 	BuiltinMilkyClientKill(pa.EndPoint.Session.Parent, pa.EndPoint)
@@ -781,31 +923,43 @@ func (pa *PlatformAdapterMilky) SetEnable(enable bool) {
 	if pa.BuiltInMode == "" {
 		if enable {
 			log.Infof("正在启用Milky服务……")
-			if pa.IntentSession == nil {
-				pa.Serve()
-				return
-			}
-			err := pa.IntentSession.Open()
-			if err != nil {
-				log.Errorf("与Milky服务进行连接时出错:%s", err.Error())
-				pa.EndPoint.State = 3
-				pa.EndPoint.Enable = false
-				return
-			}
-			info, err := pa.IntentSession.GetLoginInfo()
-			if err != nil {
-				log.Errorf("Failed to get login info: %v", err)
-			} else {
-				pa.EndPoint.UserID = fmt.Sprintf("QQ:%d", info.UIN)
-				pa.EndPoint.Nickname = info.Nickname
-				log.Infof("Milky 服务连接成功，账号<%s>(%d)", info.Nickname, info.UIN)
-			}
-			pa.EndPoint.State = 1
 			pa.EndPoint.Enable = true
+			pa.EndPoint.State = StateConnecting
+			session := pa.milkySession()
+			switch {
+			case session == nil:
+				pa.startServe()
+			case session.IsConnected():
+				pa.EndPoint.State = StateConnected
+				setEndpointLastError(pa.EndPoint, "")
+			default:
+				err := session.Open()
+				if err == nil {
+					var info *milky.LoginInfo
+					info, err = session.GetLoginInfo()
+					if err == nil {
+						pa.EndPoint.UserID = fmt.Sprintf("QQ:%d", info.UIN)
+						pa.EndPoint.Nickname = info.Nickname
+						log.Infof("Milky 服务连接成功，账号<%s>(%d)", info.Nickname, info.UIN)
+						pa.EndPoint.State = StateConnected
+						setEndpointLastError(pa.EndPoint, "")
+					}
+				}
+				if err != nil {
+					log.Errorf("与Milky服务进行连接时出错:%s", err.Error())
+					setEndpointLastError(pa.EndPoint, err.Error())
+					_ = session.CloseManually()
+					pa.clearMilkySession(0)
+					pa.startServe()
+				}
+			}
 		} else {
-			pa.EndPoint.State = 0
 			pa.EndPoint.Enable = false
-			_ = pa.IntentSession.Close()
+			pa.EndPoint.State = StateDisconnected
+			if session := pa.milkySession(); session != nil {
+				_ = session.CloseManually()
+			}
+			pa.clearMilkySession(0)
 		}
 		d := pa.EndPoint.Session.Parent
 		d.LastUpdatedTime = time.Now().Unix()
@@ -813,13 +967,16 @@ func (pa *PlatformAdapterMilky) SetEnable(enable bool) {
 		return
 	}
 	if enable {
+		pa.EndPoint.Enable = true
+		pa.EndPoint.State = StateConnecting
 		go ServeMilkyBuiltIn(pa.EndPoint.Session.Parent, pa.EndPoint)
 	} else {
-		if pa.IntentSession != nil {
-			_ = pa.IntentSession.Close()
+		if session := pa.milkySession(); session != nil {
+			_ = session.CloseManually()
+			pa.clearMilkySession(0)
 		}
 		BuiltinMilkyClientKill(pa.EndPoint.Session.Parent, pa.EndPoint)
-		pa.EndPoint.State = 0
+		pa.EndPoint.State = StateDisconnected
 		pa.EndPoint.Enable = false
 		d := pa.EndPoint.Session.Parent
 		d.LastUpdatedTime = time.Now().Unix()
@@ -871,7 +1028,12 @@ func (pa *PlatformAdapterMilky) SendToPerson(ctx *MsgContext, uid string, text s
 		log.Warnf("Skipping Milky private message to %s: no supported message elements", uid)
 		return
 	}
-	ret, err := pa.IntentSession.SendPrivateMessage(id, &elements)
+	session := pa.milkySession()
+	if session == nil {
+		log.Warnf("Milky 未连接，私聊消息未发出: %s", uid)
+		return
+	}
+	ret, err := session.SendPrivateMessage(id, &elements)
 	if err != nil {
 		log.Errorf("Failed to send private message to %s: %v", uid, err)
 		return
@@ -914,11 +1076,16 @@ func (pa *PlatformAdapterMilky) SendToGroup(ctx *MsgContext, groupID string, tex
 		log.Warnf("Skipping Milky group message to %s: no supported message elements", groupID)
 		return
 	}
+	session := pa.milkySession()
+	if session == nil {
+		log.Warnf("Milky 未连接，群消息未发出: %s", groupID)
+		return
+	}
 	var ret *milky.MessageRet
 	if len(elements) == 0 {
 		ret = &milky.MessageRet{}
 	} else {
-		ret, err = pa.IntentSession.SendGroupMessage(id, &elements)
+		ret, err = session.SendGroupMessage(id, &elements)
 	}
 	if err != nil {
 		log.Errorf("Failed to send group message to %s: %v", groupID, err)
@@ -927,7 +1094,7 @@ func (pa *PlatformAdapterMilky) SendToGroup(ctx *MsgContext, groupID string, tex
 	go func(targets []int64) {
 		for _, userID := range targets {
 			log.Debugf("Sending group Nudge: %d", userID)
-			_ = pa.IntentSession.SendGroupNudge(id, userID)
+			_ = session.SendGroupNudge(id, userID)
 			doSleepQQ(ctx)
 		}
 	}(nudgeTargets)
@@ -960,7 +1127,12 @@ func (pa *PlatformAdapterMilky) SendFileToGroup(_ *MsgContext, groupID string, p
 	if strings.HasPrefix(path, "files://") {
 		path = "file://" + path[len("files://"):]
 	}
-	_, err = pa.IntentSession.UploadGroupFile(rawID, path, filename, "")
+	session := pa.milkySession()
+	if session == nil {
+		log.Warnf("Milky 未连接，跳过发送群文件: %s", groupID)
+		return
+	}
+	_, err = session.UploadGroupFile(rawID, path, filename, "")
 	if err != nil {
 		log.Errorf("Failed to send file to group %s: %v", groupID, err)
 		return
@@ -974,7 +1146,12 @@ func (pa *PlatformAdapterMilky) QuitGroup(ctx *MsgContext, groupID string) {
 		log.Errorf("Invalid group ID %s: %v", groupID, err)
 		return
 	}
-	err = pa.IntentSession.QuitGroup(id)
+	session := pa.milkySession()
+	if session == nil {
+		log.Warnf("Milky 未连接，跳过退群: %s", groupID)
+		return
+	}
+	err = session.QuitGroup(id)
 	if err != nil {
 		log.Errorf("Failed to quit group %s: %v", groupID, err)
 		return
@@ -987,7 +1164,11 @@ func (pa *PlatformAdapterMilky) GetGroupMemberInfo(groupID string, userID string
 }
 
 func (pa *PlatformAdapterMilky) getGroupMemberInfo(groupID string, userID string, noCache bool) (*milky.GroupMemberInfo, error) {
-	if pa == nil || pa.IntentSession == nil {
+	if pa == nil {
+		return nil, errors.New("milky session unavailable")
+	}
+	session := pa.milkySession()
+	if session == nil {
 		return nil, errors.New("milky session unavailable")
 	}
 
@@ -1006,7 +1187,7 @@ func (pa *PlatformAdapterMilky) getGroupMemberInfo(groupID string, userID string
 		return nil, fmt.Errorf("invalid milky user id %q: %w", userID, err)
 	}
 
-	return pa.IntentSession.GetGroupMemberInfo(groupIDInt, userIDInt, noCache)
+	return session.GetGroupMemberInfo(groupIDInt, userIDInt, noCache)
 }
 
 func (pa *PlatformAdapterMilky) SetGroupCardName(ctx *MsgContext, cardName string) {
@@ -1025,7 +1206,12 @@ func (pa *PlatformAdapterMilky) SetGroupCardName(ctx *MsgContext, cardName strin
 		log.Errorf("Invalid user ID %s: %v", userID, err)
 		return
 	}
-	err = pa.IntentSession.SetGroupMemberCard(rawGroupIDInt, rawUserIDInt, cardName)
+	session := pa.milkySession()
+	if session == nil {
+		log.Warnf("Milky 未连接，跳过设置群名片: %s", groupID)
+		return
+	}
+	err = session.SetGroupMemberCard(rawGroupIDInt, rawUserIDInt, cardName)
 	if err != nil {
 		log.Errorf("Failed to set group card name for %s in group %s: %v", userID, groupID, err)
 	}

@@ -1542,6 +1542,9 @@ type EndPointInfoBase struct {
 
 	IsPublic bool       `json:"isPublic" yaml:"isPublic"`
 	Session  *IMSession `json:"-"        yaml:"-"`
+
+	// LastError 是最近一次连接失败的脱敏摘要，成功连接后清空。
+	LastError string `json:"lastError" yaml:"-"`
 }
 
 const (

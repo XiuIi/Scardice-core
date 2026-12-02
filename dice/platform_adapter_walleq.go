@@ -187,6 +187,7 @@ func (pa *PlatformAdapterWalleQ) Serve() int {
 
 	socket.OnConnected = func(socket gowebsocket.Socket) {
 		ep.State = 1
+		setEndpointLastError(ep, "")
 		log.Info("onebot 连接成功")
 	}
 
@@ -194,6 +195,7 @@ func (pa *PlatformAdapterWalleQ) Serve() int {
 		// if CheckDialErr(err) != syscall.ECONNREFUSED {
 		// refused 不算大事
 		log.Error("onebot connection error: ", err)
+		setEndpointLastError(ep, err.Error())
 		// }
 		pa.InPackWalleQDisconnectedCH <- 2
 	}
@@ -760,6 +762,7 @@ func (pa *PlatformAdapterWalleQ) SetEnable(enable bool) {
 	c := pa.EndPoint
 	if enable {
 		c.Enable = true
+		c.State = StateConnecting
 		pa.DiceServing = false
 
 		if pa.UseInPackWalleQ {
@@ -772,6 +775,7 @@ func (pa *PlatformAdapterWalleQ) SetEnable(enable bool) {
 		}
 	} else {
 		c.Enable = false
+		c.State = StateDisconnected
 		pa.DiceServing = false
 		if pa.UseInPackWalleQ {
 			WalleQServeProcessKill(d, c)

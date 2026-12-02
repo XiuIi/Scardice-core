@@ -24,7 +24,7 @@ type PlatformAdapterSealChat struct {
 	EndPoint *EndPointInfo `json:"-" yaml:"-"`
 
 	ConnectURL string                    `json:"connectUrl" yaml:"connectUrl"` // 连接地址
-	Token      string                    `json:"token"      yaml:"token"`
+	Token      string                    `json:"-"      yaml:"token"`
 	Socket     *gowebsocket.Socket       `json:"-"          yaml:"-"`
 	EchoMap    SyncMap[string, chan any] `json:"-"          yaml:"-"`
 	UserID     string                    `json:"-"          yaml:"-"`
@@ -123,6 +123,7 @@ func (pa *PlatformAdapterSealChat) socketSetup() {
 						ep.UserID = FormatDiceIDSealChat(data.Body.User.ID)
 						ep.Nickname = data.Body.User.Nick
 						ep.State = 1
+						setEndpointLastError(ep, "")
 						log.Infof("SealChat 连接成功: %s", ep.Nickname)
 
 						// 握手成功，通过验证
@@ -178,6 +179,7 @@ func (pa *PlatformAdapterSealChat) socketSetup() {
 	}
 	socket.OnConnectError = func(err error, socket gowebsocket.Socket) {
 		log.Errorf("SealChat websocket出现错误: %s", err)
+		setEndpointLastError(ep, err.Error())
 		pa.stopHeartbeat()
 		if !socket.IsConnected {
 			pa.Reconnecting = false
@@ -190,6 +192,11 @@ func (pa *PlatformAdapterSealChat) socketSetup() {
 	}
 	socket.OnDisconnected = func(err error, socket gowebsocket.Socket) {
 		log.Info("与SealChat服务器断开连接，尝试进行重连")
+		if err != nil {
+			setEndpointLastError(ep, err.Error())
+		} else {
+			setEndpointLastError(ep, "与SealChat服务器断开连接")
+		}
 		pa.stopHeartbeat()
 		time.Sleep(time.Duration(2) * time.Second)
 		if !pa.tryReconnect(*pa.Socket) {
@@ -484,6 +491,7 @@ func (pa *PlatformAdapterSealChat) SetEnable(enable bool) {
 	log := pa.EndPoint.Session.Parent.Logger
 	if enable {
 		pa.EndPoint.Enable = true
+		pa.EndPoint.State = StateConnecting
 		log.Infof("Sealchat 连接中")
 		if pa.Socket != nil && pa.Socket.IsConnected {
 			pa.Reconnecting = true
@@ -503,6 +511,7 @@ func (pa *PlatformAdapterSealChat) SetEnable(enable bool) {
 		}
 	} else {
 		pa.EndPoint.Enable = false
+		pa.EndPoint.State = StateDisconnected
 		pa.Reconnecting = true
 		if pa.Socket != nil && pa.Socket.IsConnected {
 			pa.Socket.Close()

@@ -263,12 +263,9 @@ func ServeMilky(d *Dice, ep *EndPointInfo) {
 		conn := ep.Adapter.(*PlatformAdapterMilky)
 		ep.BindRuntime(d.ImSession)
 		d.Logger.Infof("Milky 尝试连接")
-		if conn.Serve() != 0 {
-			d.Logger.Errorf("连接Milky失败")
-			ep.State = 3
-			d.LastUpdatedTime = time.Now().Unix()
-			d.Save(false)
-		}
+		ep.Enable = true
+		ep.State = StateConnecting
+		conn.startServe()
 	}
 }
 

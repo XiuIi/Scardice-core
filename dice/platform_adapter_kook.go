@@ -125,7 +125,8 @@ func (w kookZapWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-var kookLogTokenRe = regexp.MustCompile(`(?i)((?:access_)?token|authorization)(["']?\s*[:=]\s*["']?)([^,"'\s&}]+)`)
+// 值前允许可选的 Bot/Bearer 前缀：Authorization: Bot xxx 时不能只把 "Bot" 打码。
+var kookLogTokenRe = regexp.MustCompile(`(?i)((?:access_)?token|authorization)(["']?\s*[:=]\s*["']?)(?:(?:bot|bearer)\s+)?([^,"'\s&}]+)`)
 
 // kook go的鉴权目前并不好用，这里重写一遍
 const (

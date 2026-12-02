@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -25,6 +26,9 @@ type PlatformAdapterDiscord struct {
 	ReverseProxyCDNUrl string             `json:"reverseProxyCDNUrl" yaml:"reverseProxyCDNUrl"`
 	EndPoint           *EndPointInfo      `json:"-"                  yaml:"-"`
 	IntentSession      *discordgo.Session `json:"-"                  yaml:"-"`
+
+	serveMu      sync.Mutex
+	serveRunning bool
 }
 
 // GetGroupInfoAsync 同步一下群组信息
@@ -73,12 +77,14 @@ func (pa *PlatformAdapterDiscord) Serve() int {
 	// 这里出错很大概率是token不对
 	if err != nil {
 		pa.EndPoint.Session.Parent.Logger.Errorf("创建DiscordSession时出错:%s", err.Error())
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	if pa.ProxyURL != "" {
 		u, e := url.Parse(pa.ProxyURL)
 		if e != nil {
 			pa.EndPoint.Session.Parent.Logger.Errorf("代理地址解析错误%s", e.Error())
+			setEndpointLastError(pa.EndPoint, e.Error())
 			return 1
 		}
 		dg.Client.Transport = &http.Transport{
@@ -242,11 +248,20 @@ func (pa *PlatformAdapterDiscord) Serve() int {
 	})
 	// 这里只处理消息，未来根据需要再改这里
 	dg.Identify.Intents = discordgo.IntentsAll
+	dg.AddHandler(func(_ *discordgo.Session, _ *discordgo.Disconnect) {
+		pa.EndPoint.State = StateConnecting
+		setEndpointLastError(pa.EndPoint, "Discord 连接断开，SDK 正在自动重连")
+	})
+	dg.AddHandler(func(_ *discordgo.Session, _ *discordgo.Resumed) {
+		pa.EndPoint.State = StateConnected
+		setEndpointLastError(pa.EndPoint, "")
+	})
 	pa.IntentSession = dg
 	err = dg.Open()
 	// 这里出错要么没连上，要么连接被阻止了（懂得都懂）
 	if err != nil {
 		pa.EndPoint.Session.Parent.Logger.Errorf("与Discord服务进行连接时出错:%s", err.Error())
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	// 把bot的状态改成正在玩Scardice，这一行可以删掉，但是他很cool欸
@@ -255,6 +270,7 @@ func (pa *PlatformAdapterDiscord) Serve() int {
 	pa.EndPoint.Nickname = pa.IntentSession.State.User.Username
 	pa.EndPoint.State = 1
 	pa.EndPoint.Enable = true
+	setEndpointLastError(pa.EndPoint, "")
 	pa.EndPoint.Session.Parent.Logger.Infof("Discord 服务连接成功，账号<%s>(%s)", pa.IntentSession.State.User.Username, FormatDiceIDDiscord(pa.IntentSession.State.User.ID))
 
 	d := pa.EndPoint.Session.Parent
@@ -265,50 +281,49 @@ func (pa *PlatformAdapterDiscord) Serve() int {
 
 // DoRelogin 重新登录，虽然似乎没什么实现的必要，但还是写一下
 func (pa *PlatformAdapterDiscord) DoRelogin() bool {
-	if pa.IntentSession == nil {
-		success := pa.Serve()
-		return success == 0
-	}
-	_ = pa.IntentSession.Close()
-	err := pa.IntentSession.Open()
-	if err != nil {
-		pa.EndPoint.Session.Parent.Logger.Errorf("与Discord服务进行连接时出错:%s", err.Error())
-		pa.EndPoint.State = 0
-		return false
-	}
-	_ = pa.IntentSession.UpdateGameStatus(0, "Scardice")
-	pa.EndPoint.State = 1
 	pa.EndPoint.Enable = true
-	d := pa.EndPoint.Session.Parent
-	d.LastUpdatedTime = time.Now().Unix()
-	d.Save(false)
+	pa.EndPoint.State = StateConnecting
+	if pa.IntentSession != nil {
+		_ = pa.IntentSession.Close()
+		pa.IntentSession = nil
+	}
+	pa.startServe()
 	return true
+}
+
+func (pa *PlatformAdapterDiscord) startServe() {
+	startAdapterServeLoop(pa.EndPoint, &pa.serveMu, &pa.serveRunning, "Discord", pa.Serve)
 }
 
 // SetEnable 禁用之后骰子仍然有可能显示在线一段时间，可能是因为没有挥手机制，不过已经不会接收到事件了
 func (pa *PlatformAdapterDiscord) SetEnable(enable bool) {
 	if enable {
 		pa.EndPoint.Session.Parent.Logger.Infof("正在启用Discord服务……")
-		if pa.IntentSession == nil {
-			pa.Serve()
-			return
-		}
-		err := pa.IntentSession.Open()
-		if err != nil {
-			pa.EndPoint.Session.Parent.Logger.Errorf("与Discord服务进行连接时出错:%s", err.Error())
-			pa.EndPoint.State = 3
-			pa.EndPoint.Enable = false
-			return
-		}
-		_ = pa.IntentSession.UpdateGameStatus(0, "Scardice")
-		pa.EndPoint.Session.Parent.Logger.Infof("Discord 服务连接成功，账号<%s>(%s)", pa.IntentSession.State.User.Username, FormatDiceIDDiscord(pa.IntentSession.State.User.ID))
-		pa.EndPoint.State = 1
 		pa.EndPoint.Enable = true
+		pa.EndPoint.State = StateConnecting
+		if pa.IntentSession == nil {
+			pa.startServe()
+		} else {
+			err := pa.IntentSession.Open()
+			if err != nil {
+				pa.EndPoint.Session.Parent.Logger.Errorf("与Discord服务进行连接时出错:%s", err.Error())
+				setEndpointLastError(pa.EndPoint, err.Error())
+				_ = pa.IntentSession.Close()
+				pa.IntentSession = nil
+				pa.startServe()
+			} else {
+				_ = pa.IntentSession.UpdateGameStatus(0, "Scardice")
+				pa.EndPoint.Session.Parent.Logger.Infof("Discord 服务连接成功，账号<%s>(%s)", pa.IntentSession.State.User.Username, FormatDiceIDDiscord(pa.IntentSession.State.User.ID))
+				pa.EndPoint.State = 1
+				setEndpointLastError(pa.EndPoint, "")
+			}
+		}
 	} else {
 		pa.EndPoint.State = 0
 		pa.EndPoint.Enable = false
 		if pa.IntentSession != nil {
 			_ = pa.IntentSession.Close()
+			pa.IntentSession = nil
 		}
 	}
 	d := pa.EndPoint.Session.Parent

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,6 +46,10 @@ const (
 	GoCqhttpStateCodeClosed            = 20
 )
 
+// gocqReadTimeout 是 OneBot v11 连接在没有心跳/任何入站帧时的读超时。
+// 设为变量便于测试缩短。
+var gocqReadTimeout = 60 * time.Second
+
 type echoMapInfo struct {
 	ch            chan string
 	echoOverwrite any
@@ -61,7 +66,7 @@ type PlatformAdapterGocq struct {
 	Socket     *gowebsocket.Socket `json:"-"           yaml:"-"`
 	ConnectURL string              `json:"connectUrl"  yaml:"connectUrl"` // 连接地址
 	//nolint:gosec
-	AccessToken string `json:"accessToken" yaml:"accessToken"` // 访问令牌
+	AccessToken string `json:"-" yaml:"accessToken"` // 访问令牌
 
 	UseInPackClient bool   `json:"useInPackGoCqhttp" yaml:"useInPackGoCqhttp"` // 是否使用内置的gocqhttp
 	BuiltinMode     string `json:"builtinMode"       yaml:"builtinMode"`       // 分为 lagrange 和 gocq
@@ -441,6 +446,7 @@ func (pa *PlatformAdapterGocq) Serve() int {
 	session := s
 
 	socket := gowebsocket.New(pa.ConnectURL)
+	socket.Timeout = gocqReadTimeout
 	if pa.AccessToken != "" {
 		socket.RequestHeader.Add("Authorization", "Bearer "+pa.AccessToken)
 	}
@@ -450,6 +456,7 @@ func (pa *PlatformAdapterGocq) Serve() int {
 	socket.OnConnected = func(socket gowebsocket.Socket) {
 		defer ErrorLogAndContinue(pa.EndPoint.Session.Parent)
 		ep.State = 1
+		setEndpointLastError(ep, "")
 		if pa.IsReverse {
 			log.Info("onebot v11 反向ws连接成功")
 		} else {
@@ -472,7 +479,11 @@ func (pa *PlatformAdapterGocq) Serve() int {
 		log.Error("onebot v11 connection error: ", err)
 		log.Info("onebot wss connection addr: ", socket.Url)
 		// }
-		pa.InPackGoCqhttpDisconnectedCH <- 2
+		setEndpointLastError(ep, err.Error())
+		select {
+		case pa.InPackGoCqhttpDisconnectedCH <- 2:
+		case <-time.After(time.Second):
+		}
 	}
 
 	// {"channel_id":"3574366","guild_id":"51541481646552899","message":"说句话试试","message_id":"BAC3HLRYvXdDAAAAAAA2il4AAAAAAAAABA==","message_type":"guild","post_type":"mes
@@ -1126,10 +1137,16 @@ func (pa *PlatformAdapterGocq) Serve() int {
 
 		log.Info("onebot 服务的连接被对方关闭")
 		_ = pa.EndPoint.Session.Parent.SendMail("", MailTypeConnectClose, NoticeTypeSystem)
-		pa.InPackGoCqhttpDisconnectedCH <- 1
+		select {
+		case pa.InPackGoCqhttpDisconnectedCH <- 1:
+		case <-time.After(time.Second):
+		}
 	}
 
 	if pa.IsReverse {
+		if pa.AccessToken == "" {
+			log.Warn("OneBot 反向 WS 未配置 AccessToken，按历史配置继续监听")
+		}
 		go func() {
 			if pa.IsReverse && pa.reverseApp != nil {
 				_ = pa.reverseApp.Close()
@@ -1138,8 +1155,18 @@ func (pa *PlatformAdapterGocq) Serve() int {
 
 			e := echo.New()
 
-			upgrader := websocket.Upgrader{}
+			// 只允许不带 Origin 的协议端升级，避免浏览器网页借用本机地址接入。
+			upgrader := websocket.Upgrader{
+				CheckOrigin: func(r *http.Request) bool {
+					return r.Header.Get("Origin") == ""
+				},
+			}
 			e.GET("/ws", func(c echo.Context) error {
+				if pa.AccessToken != "" &&
+					!onebotAuthorizationMatches(pa.AccessToken, c.Request().Header.Get("Authorization")) {
+					log.Warn("OneBot 反向 WS Token 验证失败，拒绝连接")
+					return c.String(http.StatusUnauthorized, "token验证失败")
+				}
 				ws, err := upgrader.Upgrade(c.Response(), c.Request(), nil)
 				if err != nil {
 					return err
@@ -1147,6 +1174,7 @@ func (pa *PlatformAdapterGocq) Serve() int {
 				defer ws.Close()
 
 				socketClone := gowebsocket.New("")
+				socketClone.Timeout = gocqReadTimeout
 				socketClone.OnDisconnected = socket.OnDisconnected
 				socketClone.OnTextMessage = socket.OnTextMessage
 				socketClone.OnBinaryMessage = socket.OnBinaryMessage
@@ -1168,6 +1196,7 @@ func (pa *PlatformAdapterGocq) Serve() int {
 			err := e.Start(pa.ReverseAddr)
 			if err != nil {
 				log.Error("Onebot v11 反向WS服务关闭: ", err)
+				setEndpointLastError(pa.EndPoint, err.Error())
 				pa.diceServing = false
 			}
 		}()
@@ -1258,6 +1287,7 @@ func (pa *PlatformAdapterGocq) SetEnable(enable bool) {
 	c := pa.EndPoint
 	if enable {
 		c.Enable = true
+		c.State = StateConnecting
 
 		if pa.UseInPackClient {
 			if pa.BuiltinMode == "lagrange" {
@@ -1269,18 +1299,33 @@ func (pa *PlatformAdapterGocq) SetEnable(enable bool) {
 			} else {
 				d.Logger.Warnf("不支持或已经废弃的内置适配器模式: %s", pa.BuiltinMode)
 			}
-		} else {
+		} else if !pa.diceServing {
 			pa.GoCqhttpState = StateCodeLoginSuccessed
 			go ServeQQ(d, c)
 		}
 	} else {
 		c.Enable = false
+		c.State = StateDisconnected
 		if pa.UseInPackClient {
 			BuiltinQQServeProcessKill(d, c)
 		}
 		if pa.IsReverse && pa.reverseApp != nil {
 			_ = pa.reverseApp.Close()
 			pa.reverseApp = nil
+		}
+		if pa.InPackGoCqhttpDisconnectedCH != nil {
+			select {
+			case pa.InPackGoCqhttpDisconnectedCH <- 3:
+			case <-time.After(time.Second):
+			}
+		}
+		if pa.Socket != nil {
+			socket := pa.Socket
+			pa.Socket = nil
+			go func() {
+				defer func() { _ = recover() }()
+				socket.Close()
+			}()
 		}
 	}
 

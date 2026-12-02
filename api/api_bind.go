@@ -130,6 +130,31 @@ var (
 	dm     *dice.DiceManager
 )
 
+// managementAuthMiddleware 对 /sd-api 管理接口统一鉴权。
+// 登录、盐、公开头像、force_stop（自行校验 FSTOP_KEY）与 huma 文档保持豁免。
+func managementAuthMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		path := c.Request().URL.Path
+		if !strings.HasPrefix(path, "/sd-api/") && path != "/sd-api" {
+			return next(c)
+		}
+		switch path {
+		case "/sd-api/preInfo", "/sd-api/signin", "/sd-api/signin/salt", "/sd-api/force_stop":
+			return next(c)
+		}
+		if strings.HasPrefix(path, "/sd-api/utils/ga/") ||
+			strings.HasPrefix(path, "/sd-api/v2") ||
+			path == "/openapi.json" || path == "/openapi.yaml" ||
+			strings.HasPrefix(path, "/docs") {
+			return next(c)
+		}
+		if !doAuth(c) {
+			return c.JSON(http.StatusForbidden, nil)
+		}
+		return next(c)
+	}
+}
+
 type fStopEcho struct {
 	Key string `json:"key"`
 }
@@ -521,7 +546,10 @@ func handleGetConfigs(c echo.Context) error {
 	}
 	pluginName := c.QueryParam("pluginName")
 	resp := getConfigResp{}
-	for k, v := range myDice.ConfigManager.Plugins {
+	for k, v := range myDice.ConfigManager.Snapshot() {
+		if v == nil {
+			continue
+		}
 		if pluginName != "" && k != pluginName {
 			continue
 		}
@@ -618,6 +646,9 @@ func handleResetConfig(c echo.Context) error {
 }
 
 func getToken(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
 	if dm.JustForTest {
 		return c.JSON(http.StatusOK, map[string]interface{}{
 			"testMode": true,
@@ -639,6 +670,9 @@ func getToken(c echo.Context) error {
 }
 
 func checkCronExpr(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
 	req := make(map[string]string)
 	err := c.Bind(&req)
 	if err != nil {
@@ -659,6 +693,9 @@ func Bind(e *echo.Echo, _myDice *dice.DiceManager) {
 	myDice = _myDice.Dice[0]
 
 	prefix := "/sd-api"
+
+	// 管理接口统一鉴权：只覆盖 /sd-api 下的路由，静态资源与登录白名单不受影响。
+	e.Use(managementAuthMiddleware)
 
 	// 挂载 humaecho 到 echo 实例
 	_ = humaecho.New(e, huma.DefaultConfig("Sealdiciapi", "1.0.0"))

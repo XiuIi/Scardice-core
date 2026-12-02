@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf16"
 
@@ -18,16 +20,26 @@ import (
 	"Scardice-core/message"
 )
 
+// telegramTokenRe 匹配 Telegram Bot token（数字:字母数字），用于日志与 LastError 脱敏。
+var telegramTokenRe = regexp.MustCompile(`[0-9]{5,}:[A-Za-z0-9_-]{20,}`)
+
+func redactTelegram(text string) string {
+	if text == "" {
+		return text
+	}
+	return telegramTokenRe.ReplaceAllString(text, "<redacted>")
+}
+
 type BotLoggerWrapper struct {
 	Logger *zap.SugaredLogger
 }
 
 func (b *BotLoggerWrapper) Println(v ...interface{}) {
-	b.Logger.Error(v...)
+	b.Logger.Error(redactTelegram(fmt.Sprintln(v...)))
 }
 
 func (b *BotLoggerWrapper) Printf(format string, v ...interface{}) {
-	b.Logger.Errorf(format, v...)
+	b.Logger.Errorf("%s", redactTelegram(fmt.Sprintf(format, v...)))
 }
 
 type PlatformAdapterTelegram struct {
@@ -36,6 +48,9 @@ type PlatformAdapterTelegram struct {
 	EndPoint      *EndPointInfo    `json:"-"        yaml:"-"`
 	IntentSession *tgbotapi.BotAPI `json:"-"        yaml:"-"`
 	ActiveTime    time.Time        `json:"-"        yaml:"-"` // 用于区分adapter关闭时堆积的消息，不进入配置文件
+
+	serveMu      sync.Mutex
+	serveRunning bool
 }
 
 func (pa *PlatformAdapterTelegram) GetGroupInfoAsync(groupID string) {
@@ -83,12 +98,8 @@ func (pa *PlatformAdapterTelegram) Serve() int {
 		bot, err = tgbotapi.NewBotAPI(pa.Token)
 	}
 	if err != nil {
-		pa.EndPoint.Session.Parent.Logger.Errorf("与Telegram服务进行连接时出错:%s", err.Error())
-		ep.State = 3
-		ep.Enable = false
-		d := pa.EndPoint.Session.Parent
-		d.LastUpdatedTime = time.Now().Unix()
-		d.Save(false)
+		pa.EndPoint.Session.Parent.Logger.Errorf("与Telegram服务进行连接时出错:%s", redactTelegram(err.Error()))
+		setEndpointLastError(ep, redactTelegram(err.Error()))
 		return 1
 	}
 
@@ -97,6 +108,7 @@ func (pa *PlatformAdapterTelegram) Serve() int {
 	ep.Nickname = bot.Self.UserName
 	ep.State = 1
 	ep.Enable = true
+	setEndpointLastError(ep, "")
 	d := pa.EndPoint.Session.Parent
 	d.LastUpdatedTime = time.Now().Unix()
 	d.Save(false)
@@ -359,17 +371,19 @@ func (pa *PlatformAdapterTelegram) MemberBan(_ string, _ string, _ int64) {}
 
 func (pa *PlatformAdapterTelegram) MemberKick(_ string, _ string) {}
 
+func (pa *PlatformAdapterTelegram) startServe() {
+	startAdapterServeLoop(pa.EndPoint, &pa.serveMu, &pa.serveRunning, "Telegram", pa.Serve)
+}
+
 func (pa *PlatformAdapterTelegram) DoRelogin() bool {
 	pa.EndPoint.Session.Parent.Logger.Infof("正在启用Telegram服务……")
-	if pa.IntentSession == nil {
-		go pa.Serve()
-		return true
-	}
+	pa.EndPoint.Enable = true
+	pa.EndPoint.State = StateConnecting
 	if pa.IntentSession != nil {
 		pa.IntentSession.StopReceivingUpdates()
 		pa.IntentSession = nil
 	}
-	go pa.Serve()
+	pa.startServe()
 	return true
 }
 
@@ -377,23 +391,20 @@ func (pa *PlatformAdapterTelegram) SetEnable(enable bool) {
 	ep := pa.EndPoint
 	if enable {
 		pa.EndPoint.Session.Parent.Logger.Infof("正在启用Telegram服务……")
-		if pa.IntentSession == nil {
-			go pa.Serve()
-			return
-		}
-		if pa.IntentSession != nil {
-			pa.IntentSession.StopReceivingUpdates()
-			pa.IntentSession = nil
-		}
-		go pa.Serve()
+		ep.Enable = true
+		ep.State = StateConnecting
+		pa.startServe()
 	} else {
+		ep.Enable = false
+		ep.State = StateDisconnected
 		if pa.IntentSession != nil {
 			pa.IntentSession.StopReceivingUpdates()
 			pa.IntentSession = nil
 		}
-		pa.EndPoint.State = 0
-		ep.Enable = false
 	}
+	d := ep.Session.Parent
+	d.LastUpdatedTime = time.Now().Unix()
+	d.Save(false)
 }
 
 func (pa *PlatformAdapterTelegram) SendSegmentToGroup(ctx *MsgContext, groupID string, msg []message.IMessageElement, flag string) {

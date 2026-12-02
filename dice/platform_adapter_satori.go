@@ -31,7 +31,7 @@ type PlatformAdapterSatori struct {
 	Platform string `json:"platform" yaml:"platform"`
 	Host     string `json:"host"     yaml:"host"`
 	Port     int    `json:"port"     yaml:"port"`
-	Token    string `json:"token"    yaml:"token"`
+	Token    string `json:"-"    yaml:"token"`
 
 	wsUrl   *url.URL
 	httpUrl *url.URL
@@ -69,6 +69,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 	if err != nil {
 		log.Error("dial:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	defer resp.Body.Close()
@@ -85,6 +86,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 	if err != nil {
 		log.Error("auth failed:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 
@@ -92,6 +94,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 	if err != nil {
 		log.Error("auth failed:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	var authResp SatoriPayload[SatoriReady]
@@ -99,6 +102,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 	if err != nil {
 		log.Error("auth failed:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	log.Debugf("satori auth resp:%+v", authResp)
@@ -107,6 +111,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 	if len(logins) < 1 {
 		log.Error("invalid satori login info")
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, "invalid satori login info")
 		return 1
 	} else if len(logins) > 1 {
 		for _, loginResp := range logins {
@@ -118,6 +123,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 		if login == nil {
 			log.Error("invalid satori login info")
 			pa.EndPoint.State = 3
+			setEndpointLastError(pa.EndPoint, "invalid satori login info")
 			return 1
 		}
 	} else {
@@ -127,6 +133,7 @@ func (pa *PlatformAdapterSatori) Serve() int {
 	pa.wsUrl = &wsUrl
 	pa.httpUrl = &httpUrl
 	pa.EndPoint.State = 1
+	setEndpointLastError(pa.EndPoint, "")
 	ep.UserID = formatDiceIDSatori(pa.Platform, login.SelfID)
 	if login.User != nil {
 		ep.Nickname = login.User.Name
@@ -405,12 +412,13 @@ func (pa *PlatformAdapterSatori) SetEnable(enable bool) {
 	e := pa.EndPoint
 	if enable {
 		e.Enable = true
+		e.State = StateConnecting
 		pa.DiceServing = false
 		if pa.conn == nil {
 			go ServeQQ(d, e)
 		}
 	} else {
-		e.State = 0
+		e.State = StateDisconnected
 		e.Enable = false
 		if pa.CancelFunc != nil {
 			pa.CancelFunc()

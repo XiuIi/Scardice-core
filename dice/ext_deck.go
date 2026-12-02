@@ -1011,6 +1011,14 @@ func (e DeckCommandListItems) Len() int {
 }
 
 func deckReloadRun(d *Dice) {
+	// CAS 防重入：同步与异步加载并发时只有一个执行。
+	if !d.IsDeckLoading.CompareAndSwap(false, true) {
+		return
+	}
+	d.deckMu.Lock()
+	defer d.deckMu.Unlock()
+	defer d.IsDeckLoading.Store(false)
+
 	d.DeckList = d.DeckList[:0]
 	if d.StoreManager != nil {
 		d.StoreManager.InstalledDecks = map[string]bool{}
@@ -1031,23 +1039,38 @@ func deckReloadRun(d *Dice) {
 		}
 	}
 	d.deckCommandItemsList = lst
-	d.IsDeckLoading = false
 	d.MarkModified()
 }
 
+// DeckListSnapshot 返回 DeckList 的浅拷贝，调用方在锁外遍历。
+func (d *Dice) DeckListSnapshot() []*DeckInfo {
+	d.deckMu.RLock()
+	defer d.deckMu.RUnlock()
+	return append([]*DeckInfo(nil), d.DeckList...)
+}
+
+// DeckCommandItemsSnapshot 返回牌堆指令列表的浅拷贝。
+func (d *Dice) DeckCommandItemsSnapshot() DeckCommandListItems {
+	d.deckMu.RLock()
+	defer d.deckMu.RUnlock()
+	return append(DeckCommandListItems(nil), d.deckCommandItemsList...)
+}
+
+// LockDecks/UnlockDecks 供 API 对 DeckList 做写操作。
+func (d *Dice) LockDecks()   { d.deckMu.Lock() }
+func (d *Dice) UnlockDecks() { d.deckMu.Unlock() }
+
+func (d *Dice) RLockDecks()   { d.deckMu.RLock() }
+func (d *Dice) RUnlockDecks() { d.deckMu.RUnlock() }
+
 func DeckReload(d *Dice) {
-	if d.IsDeckLoading {
-		return
-	}
-	d.IsDeckLoading = true
 	deckReloadRun(d)
 }
 
 func DeckReloadAsync(d *Dice) {
-	if d.IsDeckLoading {
+	if d.IsDeckLoading.Load() {
 		return
 	}
-	d.IsDeckLoading = true
 	go func() {
 		d.Logger.Info("牌堆开始异步加载")
 		deckReloadRun(d)
@@ -1056,7 +1079,10 @@ func DeckReloadAsync(d *Dice) {
 }
 
 func deckDraw(ctx *MsgContext, deckName string, shufflePool bool) (bool, string, error) {
-	for _, i := range ctx.Dice.DeckList {
+	d := ctx.Dice
+	d.deckMu.RLock()
+	defer d.deckMu.RUnlock()
+	for _, i := range d.DeckList {
 		if i.Enable {
 			_, deckExists := i.Command[deckName]
 			if deckExists {
@@ -1084,7 +1110,7 @@ func RegisterBuiltinExtDeck(d *Dice) {
 		ShortHelp:               helpDraw,
 		Help:                    "抽牌命令: \n" + helpDraw,
 		Solve: func(ctx *MsgContext, msg *Message, cmdArgs *CmdArgs) CmdExecuteResult {
-			if d.IsDeckLoading {
+			if d.IsDeckLoading.Load() {
 				ReplyToSender(ctx, msg, "牌堆尚未就绪，可能正在重新装载")
 				return CmdExecuteResult{Matched: true, Solved: true}
 			}
@@ -1098,7 +1124,7 @@ func RegisterBuiltinExtDeck(d *Dice) {
 
 			if strings.EqualFold(deckName, "list") { //nolint:nestif
 				var textBuilder strings.Builder
-				for _, i := range ctx.Dice.DeckList {
+				for _, i := range d.DeckListSnapshot() {
 					if i.Enable {
 						author := fmt.Sprintf(" 作者:%s", i.Author)
 						version := fmt.Sprintf(" 版本:%s", i.Version)
@@ -1117,10 +1143,11 @@ func RegisterBuiltinExtDeck(d *Dice) {
 			} else if strings.EqualFold(deckName, "desc") {
 				// 查看详情
 				text := cmdArgs.GetArgN(2)
-				matches := fuzzy.FindFrom(text, d.deckCommandItemsList)
+				items := d.DeckCommandItemsSnapshot()
+				matches := fuzzy.FindFrom(text, items)
 				if len(matches) > 0 {
 					text := "牌堆信息:\n"
-					i := ctx.Dice.deckCommandItemsList[matches[0].Index].deck
+					i := items[matches[0].Index].deck
 					author := fmt.Sprintf("作者: %s", i.Author)
 					version := fmt.Sprintf("版本: %s", i.Version)
 					var cmds []string
@@ -1150,7 +1177,7 @@ func RegisterBuiltinExtDeck(d *Dice) {
 				specified := cmdArgs.GetArgN(2)
 				text := "牌组关键字列表:\n"
 				var keys []string
-				for _, i := range ctx.Dice.DeckList {
+				for _, i := range d.DeckListSnapshot() {
 					if i.Enable {
 						if strings.Contains(i.Name, specified) {
 							for j, isShow := range i.Command {
@@ -1185,7 +1212,7 @@ func RegisterBuiltinExtDeck(d *Dice) {
 			} else if strings.EqualFold(deckName, "search") {
 				text := cmdArgs.GetArgN(2)
 				if text != "" {
-					matches := fuzzy.FindFrom(text, d.deckCommandItemsList)
+					matches := fuzzy.FindFrom(text, d.DeckCommandItemsSnapshot())
 
 					right := len(matches)
 					if right == 0 {
@@ -1248,7 +1275,7 @@ func RegisterBuiltinExtDeck(d *Dice) {
 					prefix := DiceFormatTmpl(ctx, "其它:抽牌_结果前缀")
 					ReplyToSender(ctx, msg, prefix+result)
 				} else {
-					matches := fuzzy.FindFrom(deckName, d.deckCommandItemsList)
+					matches := fuzzy.FindFrom(deckName, d.DeckCommandItemsSnapshot())
 					right := len(matches)
 					if right > 10 {
 						right = 4
@@ -1458,7 +1485,8 @@ func executeDeck(ctx *MsgContext, deckInfo *DeckInfo, deckName string, shufflePo
 }
 
 func getDeckGroup(deckInfo *DeckInfo, deckName string) (deckGroup []string) {
-	deckGroup = deckInfo.DeckItems[deckName]
+	// 复制一份，避免 append 复用 DeckItems 底层数组影响其他读者。
+	deckGroup = append([]string(nil), deckInfo.DeckItems[deckName]...)
 	if !deckInfo.Cloud {
 		return deckGroup
 	}

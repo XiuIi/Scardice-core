@@ -46,6 +46,8 @@ DOWNLOAD_SPEED_LIMIT="${DOWNLOAD_SPEED_LIMIT:-10240}"
 DOWNLOAD_SPEED_TIME="${DOWNLOAD_SPEED_TIME:-30}"
 DOWNLOAD_AXEL_TIMEOUT="${DOWNLOAD_AXEL_TIMEOUT:-300}"
 PACK_RUNTIME_ASSETS="${PACK_RUNTIME_ASSETS:-1}"
+# Milky 内置模式依赖的 lagrangeV2 上游授权未确认，默认不打包。
+PACK_LAGRANGE_V2="${PACK_LAGRANGE_V2:-0}"
 RUNTIME_ASSETS_STRICT="${RUNTIME_ASSETS_STRICT:-1}"
 REDOWNLOAD_RUNTIME_ASSETS=0
 DOWNLOAD_PROXY=""
@@ -513,24 +515,28 @@ prepare_target_runtime_assets() {
 		echo "[Build] 提示：${goos}/${goarch} 没有可用的 Lagrange 打包资源，跳过。"
 	fi
 
-	milky_url="$(resolve_milky_url "$goos" "$goarch")"
-	if [[ -n "$milky_url" ]]; then
-		local milky_source_name="lagrangeV2"
-		local milky_cache_file
-		local milky_dir="$RUNTIME_CACHE_DIR/milky.${target}"
-		milky_cache_file="$(milky_cache_file_for_target "$goos" "$goarch")"
-		if [[ "$goos" == "windows" ]]; then
-			milky_source_name="lagrangeV2.exe"
-		fi
-		if download_file_with_cache "$milky_url" "$milky_cache_file" "Milky ${goos}/${goarch}" &&
-			sync_cached_file_dir "$milky_cache_file" "$milky_dir" "$milky_source_name" "Milky ${goos}/${goarch}"; then
-			TARGET_MILKY_DIR="$milky_dir"
-		elif [[ "$RUNTIME_ASSETS_STRICT" == "1" ]]; then
-			echo "[Build] 错误：无法准备 Milky ${goos}/${goarch}"
-			exit 1
+	if [[ "$PACK_LAGRANGE_V2" == "1" ]]; then
+		milky_url="$(resolve_milky_url "$goos" "$goarch")"
+		if [[ -n "$milky_url" ]]; then
+			local milky_source_name="lagrangeV2"
+			local milky_cache_file
+			local milky_dir="$RUNTIME_CACHE_DIR/milky.${target}"
+			milky_cache_file="$(milky_cache_file_for_target "$goos" "$goarch")"
+			if [[ "$goos" == "windows" ]]; then
+				milky_source_name="lagrangeV2.exe"
+			fi
+			if download_file_with_cache "$milky_url" "$milky_cache_file" "Milky ${goos}/${goarch}" &&
+				sync_cached_file_dir "$milky_cache_file" "$milky_dir" "$milky_source_name" "Milky ${goos}/${goarch}"; then
+				TARGET_MILKY_DIR="$milky_dir"
+			elif [[ "$RUNTIME_ASSETS_STRICT" == "1" ]]; then
+				echo "[Build] 错误：无法准备 Milky ${goos}/${goarch}"
+				exit 1
+			fi
+		else
+			echo "[Build] 提示：${goos}/${goarch} 没有可用的 Milky 打包资源，跳过。"
 		fi
 	else
-		echo "[Build] 提示：${goos}/${goarch} 没有可用的 Milky 打包资源，跳过。"
+		echo "[Build] 提示：PACK_LAGRANGE_V2=0，跳过 Milky/lagrangeV2 打包。"
 	fi
 
 	yogurt_url="$(resolve_yogurt_url "$goos" "$goarch")"
@@ -885,7 +891,10 @@ if [[ "${CGO_ENABLED_VALUE}" -eq 1 ]]; then
 fi
 
 CUR_TIME="$(date +%Y%m%d)"
-if GIT_HASH="$(git rev-parse --short=7 HEAD 2>/dev/null)"; then
+if [[ -n "${VERSION_BUILD_METADATA:-}" ]]; then
+	# 允许发布包沿用既有版本号（本次为同名覆盖构建，不新增版本）。
+	echo "[Build] 使用外部指定的 VERSION_BUILD_METADATA=${VERSION_BUILD_METADATA}"
+elif GIT_HASH="$(git rev-parse --short=7 HEAD 2>/dev/null)"; then
 	VERSION_BUILD_METADATA="+${CUR_TIME}.${GIT_HASH}"
 else
 	VERSION_BUILD_METADATA="+${CUR_TIME}.nogit"

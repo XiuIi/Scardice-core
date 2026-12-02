@@ -120,7 +120,7 @@ func newMilkyForwardTestContext(session *milky.Session, onMessageSend func(*MsgC
 		Platform:     "QQ",
 		ProtocolType: "milky",
 	}}
-	adapter := &PlatformAdapterMilky{EndPoint: endpoint, IntentSession: session}
+	adapter := &PlatformAdapterMilky{EndPoint: endpoint, intentSession: session}
 	endpoint.Adapter = adapter
 	endpoint.BindRuntime(dice.ImSession)
 	return adapter, &MsgContext{Dice: dice, EndPoint: endpoint}

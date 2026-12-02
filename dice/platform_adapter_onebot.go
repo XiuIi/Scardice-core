@@ -31,7 +31,7 @@ import (
 
 type PlatformAdapterOnebot struct {
 	EndPoint            *EndPointInfo `json:"-"                     yaml:"-"`
-	Token               string        `json:"token"                 yaml:"token"`                 // 正向或者反向时，使用的Token
+	Token               string        `json:"-"                 yaml:"token"`                     // 正向或者反向时，使用的Token
 	ConnectURL          string        `json:"connectUrl"            yaml:"connectUrl"`            // 正向时 连接地址
 	Mode                string        `json:"mode"                  yaml:"mode"`                  // 什么模式 server是反向，client是正向，http
 	ReverseUrl          string        `json:"reverseUrl"            yaml:"reverseUrl"`            // 反向时 监听地址
@@ -76,6 +76,11 @@ type PlatformAdapterOnebot struct {
 	// 避免旧会话的 disconnect 误伤新连接。
 	reverseSessionMu       sync.Mutex
 	activeReverseSessionID string
+
+	// 反向 WS 空闲看门狗：协议端可能半死（连接还在但不再上报）。
+	// 只有见过心跳后才启用超时，避免不提供心跳的实现被误杀。
+	lastRecv      atomic.Int64
+	heartbeatSeen atomic.Bool
 
 	// 当前活动的 WebSocket。重连/新对端接入时关闭旧连接，并只处理当前
 	// 会话的事件，避免旧 socket 继续执行指令造成重复回复。
@@ -778,6 +783,13 @@ func (p *PlatformAdapterOnebot) onConnected(kws *socketio.WebsocketWrapper) {
 		p.reverseSessionMu.Lock()
 		p.activeReverseSessionID = kws.GetUUID()
 		p.reverseSessionMu.Unlock()
+		p.lastRecv.Store(time.Now().UnixNano())
+		// 局部捕获 ctx，避免 watcher 直接读被重建的 p.ctx。
+		ctx := p.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		go p.watchReverseIdle(ctx, kws)
 	}
 	_ = p.sm.Event(context.Background(), "connect_ok")
 	if p.EndPoint != nil && p.EndPoint.Session != nil {
@@ -796,6 +808,11 @@ func (p *PlatformAdapterOnebot) setCurrentConnection(kws *socketio.WebsocketWrap
 		p.currentSessionUUID = kws.GetUUID()
 	}
 	p.sessionMu.Unlock()
+	if kws != nil {
+		// 新连接从零开始：未见心跳前看门狗不启用超时。
+		p.lastRecv.Store(time.Now().UnixNano())
+		p.heartbeatSeen.Store(false)
+	}
 	if old != nil && old != kws {
 		// 关闭旧会话；它的断线回调会因 UUID 不匹配而被忽略。
 		old.Close()
@@ -815,6 +832,15 @@ func (p *PlatformAdapterOnebot) closeCurrentConnection() {
 	p.currentSessionUUID = "\x00closed"
 	p.sessionMu.Unlock()
 	old.Close()
+}
+
+// takeActiveReverseSession 清空并返回此前是否存在已登录的反向会话。
+func (p *PlatformAdapterOnebot) takeActiveReverseSession() bool {
+	p.reverseSessionMu.Lock()
+	defer p.reverseSessionMu.Unlock()
+	wasActive := p.activeReverseSessionID != ""
+	p.activeReverseSessionID = ""
+	return wasActive
 }
 
 func (p *PlatformAdapterOnebot) isCurrentKws(kws *socketio.WebsocketWrapper) bool {
@@ -895,13 +921,8 @@ func (p *PlatformAdapterOnebot) initializeCommonResources() {
 			}
 			p.logger.Infof("[反向WS] 连接断开，会话ID: %s", payload.SocketUUID)
 
-			p.reverseSessionMu.Lock()
-			isActive := p.activeReverseSessionID == payload.SocketUUID
-			if isActive {
-				p.activeReverseSessionID = ""
-			}
-			p.reverseSessionMu.Unlock()
-			if !isActive || !p.desiredEnabled || p.isShuttingDown || p.sm == nil {
+			wasActive := p.takeActiveReverseSession()
+			if !wasActive || !p.desiredEnabled || p.isShuttingDown || p.sm == nil {
 				return
 			}
 			// 监听器仍在，等协议端重新接入；先把端点从“已连接”回置为“连接中”。
@@ -969,6 +990,7 @@ func (p *PlatformAdapterOnebot) setupClientConnection() error {
 			return
 		}
 		p.logger.Errorf("连接失败: %v", err)
+		setEndpointLastError(p.EndPoint, err.Error())
 		_ = p.sm.Event(context.Background(), "connect_fail")
 	}
 
@@ -992,6 +1014,9 @@ func (p *PlatformAdapterOnebot) setupClientConnection() error {
 		// 已连接后断开：先等待最小退避再进入 connecting，避免协议端
 		// “接受后立即关闭”形成无间隔重连风暴。
 		p.reconnectDelay.Store(int64(onebotRetryDelay(1)))
+		if err != nil {
+			setEndpointLastError(p.EndPoint, err.Error())
+		}
 		_ = p.sm.Event(context.Background(), "connection_lost")
 	}
 
@@ -1210,6 +1235,60 @@ func (p *PlatformAdapterOnebot) startConnection() error {
 	}
 }
 
+// onebotReverseIdleTimeout 是反向 WS 在见过 heartbeat 后允许的最长静默时间。
+// 设为变量便于测试缩短。
+var onebotReverseIdleTimeout = 90 * time.Second
+
+// reverseIdleExpired 判断当前反向 WS 是否已静默超时。
+// 只有见过 heartbeat 且收到过帧时才启用；lastRecv 为 0 表示尚未收到任何帧。
+func (p *PlatformAdapterOnebot) reverseIdleExpired(now time.Time) bool {
+	if p == nil || !p.heartbeatSeen.Load() {
+		return false
+	}
+	last := p.lastRecv.Load()
+	if last == 0 {
+		return false
+	}
+	return now.Sub(time.Unix(0, last)) >= onebotReverseIdleTimeout
+}
+
+// watchReverseIdle 在反向 WS 连接半死（未断开但不再上报）时主动关闭连接，
+// 让状态机回到 waiting 并等待协议端重新接入。只有见过 heartbeat 才启用超时。
+func (p *PlatformAdapterOnebot) watchReverseIdle(ctx context.Context, kws *socketio.WebsocketWrapper) {
+	if p == nil || p.logger == nil || kws == nil {
+		return
+	}
+	timeout := onebotReverseIdleTimeout
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	interval := timeout / 3
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval < 200*time.Millisecond {
+		interval = 200 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !p.isCurrentKws(kws) || !p.desiredEnabled {
+				return
+			}
+			if p.reverseIdleExpired(time.Now()) {
+				p.logger.Warnf("[反向WS] %v 未收到任何帧，主动断开半死连接，会话ID: %s", timeout, kws.GetUUID())
+				setEndpointLastError(p.EndPoint, "反向WS 长时间未收到任何帧，已主动断开")
+				kws.Close()
+				return
+			}
+		}
+	}
+}
+
 // onebotRetryDelay 返回第 attempt 次失败后的等待时间。前 5 次指数退避
 // （2/4/8/16/32 秒），之后逐步拉长到 10 分钟封顶，断网期间不会刷屏。
 func onebotRetryDelay(attempt uint) time.Duration {
@@ -1353,6 +1432,7 @@ func (p *PlatformAdapterOnebot) cbEnterConnecting(_ context.Context, _ *loopfsm.
 		}
 	}
 	if err := p.startConnection(); err != nil {
+		setEndpointLastError(p.EndPoint, err.Error())
 		_ = p.sm.Event(context.Background(), "connect_fail")
 		return
 	}
@@ -1394,6 +1474,7 @@ func (p *PlatformAdapterOnebot) waitBeforeReconnect(delay time.Duration) bool {
 func (p *PlatformAdapterOnebot) cbEnterConnected(_ context.Context, _ *loopfsm.Event) {
 	p.EndPoint.State = StateConnected
 	p.EndPoint.Enable = true
+	setEndpointLastError(p.EndPoint, "")
 	p.updateAndSave()
 }
 

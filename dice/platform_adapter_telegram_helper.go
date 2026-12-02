@@ -23,6 +23,8 @@ func ServeTelegram(d *Dice, ep *EndPointInfo) {
 		conn := ep.Adapter.(*PlatformAdapterTelegram)
 		ep.BindRuntime(d.ImSession)
 		d.Logger.Infof("Telegram 尝试连接")
-		conn.Serve()
+		ep.Enable = true
+		ep.State = StateConnecting
+		conn.startServe()
 	}
 }

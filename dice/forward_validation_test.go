@@ -323,7 +323,7 @@ func TestMilkyForwardExpandProtocolAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter := &PlatformAdapterMilky{IntentSession: session}
+	adapter := &PlatformAdapterMilky{intentSession: session}
 	forward := adapter.loadMilkyForward("milky-forward-1", 0)
 	if gotPath != "/get_forwarded_messages" || !forward.Loaded || len(forward.Nodes) != 1 || forward.Nodes[0].SenderName != "nested" || message.ConvertMessageElementsToString(forward.Nodes[0].Elements) != ".help" {
 		t.Fatalf("Milky expansion path=%q forward=%#v", gotPath, forward)

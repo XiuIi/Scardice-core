@@ -47,6 +47,8 @@ func (p *PlatformAdapterOnebot) serveOnebotEvent(ep *evsocket.EventPayload) {
 		p.logger.Debugf("丢弃旧会话事件 - Session: %s", ep.SocketUUID)
 		return
 	}
+	// 反向 WS 空闲看门狗需要知道最近一次入站帧时间（含心跳与 API 回包）。
+	p.lastRecv.Store(time.Now().UnixNano())
 	p.logger.Debugf("Message event - User: %s - Message: %s", ep.Kws.GetStringAttribute("user_id"), string(ep.Data))
 	if !gjson.ValidBytes(ep.Data) {
 		return
@@ -660,7 +662,12 @@ func (p *PlatformAdapterOnebot) submitAsync(task func()) error {
 }
 
 func (p *PlatformAdapterOnebot) onOnebotMetaDataEvent(ep *evsocket.EventPayload) {
-
+	if !p.isCurrentKws(ep.Kws) {
+		return
+	}
+	if gjson.ParseBytes(ep.Data).Get("meta_event_type").String() == "heartbeat" {
+		p.heartbeatSeen.Store(true)
+	}
 }
 
 type GroupCache struct {

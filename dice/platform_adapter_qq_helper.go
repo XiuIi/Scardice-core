@@ -73,7 +73,8 @@ func serverGocq(d *Dice, ep *EndPointInfo, conn *PlatformAdapterGocq) {
 	conn.reconnectTimes = 0
 	for !checkQuit() {
 		// 骰子开始连接
-		d.Logger.Infof("开始连接 onebot 服务，帐号 <%s>(%s)，重试计数[%d/%d]", ep.Nickname, ep.UserID, conn.reconnectTimes, 5)
+		conn.reconnectTimes++
+		d.Logger.Infof("开始连接 onebot 服务，帐号 <%s>(%s)，重试计数[%d]", ep.Nickname, ep.UserID, conn.reconnectTimes)
 		ret := ep.Adapter.Serve()
 
 		if ret == 0 {
@@ -85,21 +86,17 @@ func serverGocq(d *Dice, ep *EndPointInfo, conn *PlatformAdapterGocq) {
 		}
 
 		if conn.GoCqhttpState == StateCodeInLogin || conn.GoCqhttpState == StateCodeInLoginQrCode {
-			time.Sleep(15 * time.Second)
+			if !sleepWhileEnabled(ep, 15*time.Second) {
+				break
+			}
 			continue
 		}
 
-		conn.reconnectTimes++
-		if conn.reconnectTimes > 5 {
-			d.Logger.Infof("onebot 连接重试次数过多，先行中断: <%s>(%s)", ep.Nickname, ep.UserID)
-			ep.State = StateDisconnected
-			conn.GoCqhttpState = StateCodeLoginFailed
-			d.LastUpdatedTime = time.Now().Unix()
-			d.Save(false)
+		wait := adapterRetryDelay(uint(conn.reconnectTimes))
+		d.Logger.Infof("onebot 连接失败，%v 后重试: <%s>(%s)", wait, ep.Nickname, ep.UserID)
+		if !sleepWhileEnabled(ep, wait) {
 			break
 		}
-
-		time.Sleep(15 * time.Second)
 	}
 
 	conn.diceServing = false
@@ -174,7 +171,8 @@ func serverRed(d *Dice, ep *EndPointInfo, conn *PlatformAdapterRed) {
 
 	for ep.Enable && conn.DiceServing {
 		// 骰子开始连接
-		d.Logger.Infof("开始连接 red 服务，帐号 <%s>(%s)，重试计数[%d/%d]", ep.Nickname, ep.UserID, waitTimes, 5)
+		waitTimes++
+		d.Logger.Infof("开始连接 red 服务，帐号 <%s>(%s)，重试计数[%d]", ep.Nickname, ep.UserID, waitTimes)
 		ret := ep.Adapter.Serve()
 
 		if !ep.Enable || !conn.DiceServing {
@@ -184,18 +182,13 @@ func serverRed(d *Dice, ep *EndPointInfo, conn *PlatformAdapterRed) {
 			break
 		}
 
-		waitTimes += 1
-		if waitTimes > 5 {
-			d.Logger.Infof("red 连接重试次数过多，先行中断: <%s>(%s)", ep.Nickname, ep.UserID)
-			conn.DiceServing = false
-			ep.State = StateDisconnected
-			d.LastUpdatedTime = time.Now().Unix()
-			d.Save(false)
+		wait := adapterRetryDelay(uint(waitTimes))
+		d.Logger.Infof("red 连接失败，%v 后重试: <%s>(%s)", wait, ep.Nickname, ep.UserID)
+		if !sleepWhileEnabled(ep, wait) {
 			break
 		}
-
-		time.Sleep(15 * time.Second)
 	}
+	conn.DiceServing = false
 }
 
 func serverSatori(d *Dice, ep *EndPointInfo, conn *PlatformAdapterSatori) {

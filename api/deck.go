@@ -17,7 +17,7 @@ func deckList(c echo.Context) error {
 		return c.JSON(http.StatusForbidden, nil)
 	}
 
-	return c.JSON(http.StatusOK, myDice.DeckList)
+	return c.JSON(http.StatusOK, myDice.DeckListSnapshot())
 }
 
 func deckReload(c echo.Context) error {
@@ -88,6 +88,7 @@ func deckEnable(c echo.Context) error {
 	err := c.Bind(&v)
 
 	if err == nil {
+		myDice.LockDecks()
 		for _, deck := range myDice.DeckList {
 			if deck.Filename == v.Filename {
 				deck.Enable = v.Enable
@@ -95,6 +96,7 @@ func deckEnable(c echo.Context) error {
 				break
 			}
 		}
+		myDice.UnlockDecks()
 	}
 
 	return c.JSON(http.StatusOK, myDice.Config.BanList)
@@ -116,6 +118,7 @@ func deckDelete(c echo.Context) error {
 	err := c.Bind(&v)
 
 	if err == nil && v.Filename != "" {
+		myDice.LockDecks()
 		for _, deck := range myDice.DeckList {
 			if deck.Filename == v.Filename {
 				dice.DeckDelete(myDice, deck)
@@ -123,6 +126,7 @@ func deckDelete(c echo.Context) error {
 				break
 			}
 		}
+		myDice.UnlockDecks()
 	}
 
 	return c.JSON(http.StatusOK, nil)
@@ -141,20 +145,30 @@ func deckCheckUpdate(c echo.Context) error {
 	err := c.Bind(&v)
 
 	if err == nil && v.Filename != "" {
+		// 只在锁内复制更新所需的字段，网络请求放到锁外。
+		var deckCopy *dice.DeckInfo
+		myDice.RLockDecks()
 		for _, deck := range myDice.DeckList {
 			if deck.Filename == v.Filename {
-				oldDeck, newDeck, tempFileName, err := myDice.DeckCheckUpdate(deck)
-				if err != nil {
-					return Error(&c, err.Error(), Response{})
-				}
-				return Success(&c, Response{
-					"old":          oldDeck,
-					"new":          newDeck,
-					"format":       deck.FileFormat,
-					"filename":     deck.Filename,
-					"tempFileName": tempFileName,
-				})
+				copied := *deck
+				copied.UpdateUrls = append([]string(nil), deck.UpdateUrls...)
+				deckCopy = &copied
+				break
 			}
+		}
+		myDice.RUnlockDecks()
+		if deckCopy != nil {
+			oldDeck, newDeck, tempFileName, err := myDice.DeckCheckUpdate(deckCopy)
+			if err != nil {
+				return Error(&c, err.Error(), Response{})
+			}
+			return Success(&c, Response{
+				"old":          oldDeck,
+				"new":          newDeck,
+				"format":       deckCopy.FileFormat,
+				"filename":     deckCopy.Filename,
+				"tempFileName": tempFileName,
+			})
 		}
 	}
 	return Success(&c, Response{})
@@ -174,16 +188,19 @@ func deckUpdate(c echo.Context) error {
 	err := c.Bind(&v)
 
 	if err == nil && v.Filename != "" {
+		myDice.LockDecks()
 		for _, deck := range myDice.DeckList {
 			if deck.Filename == v.Filename {
 				err := myDice.DeckUpdate(deck, v.TempFileName)
 				if err != nil {
+					myDice.UnlockDecks()
 					return Error(&c, err.Error(), Response{})
 				}
 				myDice.MarkModified()
 				break
 			}
 		}
+		myDice.UnlockDecks()
 	}
 	return Success(&c, Response{})
 }

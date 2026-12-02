@@ -1,8 +1,6 @@
 package dice
 
 import (
-	"time"
-
 	"github.com/google/uuid"
 )
 
@@ -28,12 +26,8 @@ func ServeDodo(d *Dice, ep *EndPointInfo) {
 		conn := ep.Adapter.(*PlatformAdapterDodo)
 		ep.BindRuntime(d.ImSession)
 		d.Logger.Infof("Dodo 尝试连接")
-		if conn.Serve() != 0 {
-			d.Logger.Errorf("连接Dodo失败")
-			ep.State = 3
-			ep.Enable = false
-			d.LastUpdatedTime = time.Now().Unix()
-			d.Save(false)
-		}
+		ep.Enable = true
+		ep.State = StateConnecting
+		conn.startServe()
 	}
 }

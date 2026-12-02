@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Szzrain/dodo-open-go/client"
@@ -26,6 +27,9 @@ type PlatformAdapterDodo struct {
 	WebSocket         websocket.Client                                        `json:"-"        yaml:"-"`
 	UserPermCache     *SyncMap[string, *SyncMap[string, *GuildPermCacheItem]] `json:"-"        yaml:"-"`
 	RetryConnectTimes int                                                     `json:"-"        yaml:"-"` // 重连次数
+
+	serveMu      sync.Mutex
+	serveRunning bool
 }
 
 const (
@@ -63,6 +67,7 @@ func (pa *PlatformAdapterDodo) Serve() int {
 	instance, err := client.New(clientID, token, client.WithTimeout(time.Second*3))
 	pa.Client = instance
 	if err != nil {
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	selfid, err := instance.GetBotInfo(context.Background())
@@ -105,33 +110,15 @@ func (pa *PlatformAdapterDodo) Serve() int {
 	// 主动连接到 WebSocket 服务器
 	if err = ws.Connect(); err != nil {
 		logger.Errorf("Dodo连接错误:%s", err.Error())
-		for pa.RetryConnectTimes <= 5 {
-			pa.RetryConnectTimes++
-			time.Sleep(time.Second * 5)
-			pa.EndPoint.Session.Parent.Logger.Infof("Dodo 尝试重连, 第 [%d/5] 次", pa.RetryConnectTimes)
-			ws.Close()
-			if err = ws.Connect(); err == nil {
-				pa.RetryConnectTimes = 0
-				pa.EndPoint.State = 1
-				break
-			} else {
-				logger.Errorf("Dodo连接错误:%s", err.Error())
-			}
-		}
-		if err != nil {
-			logger.Errorf("Dodo 短时间内重试次数过多，先行中断")
-			pa.EndPoint.State = 3
-			d := pa.EndPoint.Session.Parent
-			d.LastUpdatedTime = time.Now().Unix()
-			d.Save(false)
-			return 1
-		}
+		setEndpointLastError(pa.EndPoint, err.Error())
+		return 1
 	}
 	pa.WebSocket = ws
 	pa.EndPoint.State = 1
 	pa.RetryConnectTimes = 0
 	pa.EndPoint.Session.Parent.Logger.Infof("Dodo 连接成功")
 	pa.EndPoint.Enable = true
+	setEndpointLastError(pa.EndPoint, "")
 	d := pa.EndPoint.Session.Parent
 	d.LastUpdatedTime = time.Now().Unix()
 	d.Save(false)
@@ -140,7 +127,8 @@ func (pa *PlatformAdapterDodo) Serve() int {
 		if err != nil {
 			logger.Errorf("Dodo监听错误:%s", err.Error())
 			if pa.EndPoint.Enable {
-				pa.EndPoint.State = 3
+				setEndpointLastError(pa.EndPoint, err.Error())
+				pa.EndPoint.State = StateConnecting
 				d := pa.EndPoint.Session.Parent
 				d.LastUpdatedTime = time.Now().Unix()
 				d.Save(false)
@@ -282,6 +270,10 @@ func (pa *PlatformAdapterDodo) refreshPermCache(guildID string, userID string) (
 	return aperm
 }
 
+func (pa *PlatformAdapterDodo) startServe() {
+	startAdapterServeLoop(pa.EndPoint, &pa.serveMu, &pa.serveRunning, "Dodo", pa.Serve)
+}
+
 func (pa *PlatformAdapterDodo) DoRelogin() bool {
 	defer func() {
 		_ = recover()
@@ -291,12 +283,12 @@ func (pa *PlatformAdapterDodo) DoRelogin() bool {
 		pa.WebSocket.Close()
 		pa.Client = nil
 		pa.WebSocket = nil
-		pa.EndPoint.State = 0
-		pa.EndPoint.Enable = false
 	}
 	logger.Infof("正在启用Dodo……")
-	pa.Serve()
-	return false
+	pa.EndPoint.Enable = true
+	pa.EndPoint.State = StateConnecting
+	pa.startServe()
+	return true
 }
 
 func (pa *PlatformAdapterDodo) SetEnable(enable bool) {
@@ -309,18 +301,23 @@ func (pa *PlatformAdapterDodo) SetEnable(enable bool) {
 			pa.WebSocket.Close()
 			pa.Client = nil
 			pa.WebSocket = nil
-			pa.EndPoint.State = 0
-			pa.EndPoint.Enable = false
 		}
 		logger.Infof("正在启用Dodo……")
-		pa.Serve()
+		pa.EndPoint.Enable = true
+		pa.EndPoint.State = StateConnecting
+		pa.startServe()
 	} else {
-		pa.WebSocket.Close()
+		if pa.WebSocket != nil {
+			pa.WebSocket.Close()
+		}
 		pa.Client = nil
 		pa.WebSocket = nil
-		pa.EndPoint.State = 0
+		pa.EndPoint.State = StateDisconnected
 		pa.EndPoint.Enable = false
 	}
+	d := pa.EndPoint.Session.Parent
+	d.LastUpdatedTime = time.Now().Unix()
+	d.Save(false)
 }
 
 func (pa *PlatformAdapterDodo) SendSegmentToGroup(ctx *MsgContext, groupID string, msg []message.IMessageElement, flag string) {

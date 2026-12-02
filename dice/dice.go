@@ -212,7 +212,9 @@ type Dice struct {
 	DBOperator    engine.DatabaseOperator
 	Logger        *zap.SugaredLogger `yaml:"-"` // 日志
 	LogWriter     *logger.UIWriter   `yaml:"-"` // 用于api的log对象
-	IsDeckLoading bool               `yaml:"-"` // 正在加载中
+	IsDeckLoading atomic.Bool        `yaml:"-"` // 正在加载中
+	// deckMu 保护 DeckList 与 deckCommandItemsList 的读写。
+	deckMu sync.RWMutex `json:"-" yaml:"-"`
 
 	// 由于被导出的原因，暂时不迁移至 config
 	DeckList      []*DeckInfo `jsbind:"deckList"      yaml:"deckList"`      // 牌堆信息
@@ -314,6 +316,28 @@ type Dice struct {
 }
 
 var globalRandSource = randcore.NewGlobalOwner(logger.M())
+
+func (d *Dice) runAfterLoadedCallbacks() {
+	log := d.Logger
+	if log == nil {
+		log = zap.S().Named(logger.LogKeyAdapter)
+	}
+	for _, i := range d.RunAfterLoaded {
+		if i == nil {
+			continue
+		}
+		func(cb func()) {
+			defer func() {
+				// 每个回调独立 recover，一个回调 panic 不能阻止其余回调执行
+				if r := recover(); r != nil {
+					log.Error("RunAfterLoaded 报错: ", r)
+				}
+			}()
+			cb()
+		}(i)
+	}
+	d.RunAfterLoaded = nil
+}
 
 func (d *Dice) MarkModified() {
 	d.LastUpdatedTime = time.Now().Unix()
@@ -449,15 +473,7 @@ func (d *Dice) Init(operator engine.DatabaseOperator, uiWriter *logger.UIWriter)
 		}
 	}
 
-	for _, i := range d.RunAfterLoaded {
-		defer func() {
-			// 防止报错
-			if r := recover(); r != nil {
-				loggerInstance.Error("RunAfterLoaded 报错: ", r)
-			}
-		}()
-		i()
-	}
+	d.runAfterLoadedCallbacks()
 	d.RunAfterLoaded = []func(){}
 
 	autoSave := func() {

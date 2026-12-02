@@ -203,5 +203,8 @@ func (checker *networkHealthChecker) handle(c echo.Context) error {
 }
 
 func checkNetworkHealth(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
 	return networkHealthChecks.handle(c)
 }

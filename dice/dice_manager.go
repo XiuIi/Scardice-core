@@ -299,7 +299,10 @@ func (dm *DiceManager) Save() {
 
 	data, err := yaml.Marshal(dc) //nolint:gosec
 	if err == nil {
-		_ = utils.AtomicWriteFile("./data/dice.yaml", data, 0644)
+		err = utils.AtomicWriteFile("./data/dice.yaml", data, 0644)
+	}
+	if err != nil && len(dm.Dice) > 0 && dm.Dice[0].Logger != nil {
+		dm.Dice[0].Logger.Errorf("保存 dice.yaml 失败: %v", err)
 	}
 }
 

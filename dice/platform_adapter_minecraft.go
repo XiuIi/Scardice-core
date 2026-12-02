@@ -72,6 +72,9 @@ func (pa *PlatformAdapterMinecraft) reconnectDelay(attempt int) time.Duration {
 
 func (pa *PlatformAdapterMinecraft) tryReconnect(socket gowebsocket.Socket) {
 	log := pa.EndPoint.Session.Parent.Logger
+	if !pa.EndPoint.Enable {
+		return
+	}
 	if pa.Reconnecting {
 		return
 	}
@@ -101,6 +104,7 @@ func (pa *PlatformAdapterMinecraft) socketSetup() {
 		ep.State = 1
 		ep.Enable = true
 		pa.RetryTimes = 0
+		setEndpointLastError(ep, "")
 
 		d := ep.Session.Parent
 		d.LastUpdatedTime = time.Now().Unix()
@@ -117,11 +121,16 @@ func (pa *PlatformAdapterMinecraft) socketSetup() {
 	}
 	socket.OnConnectError = func(err error, socket gowebsocket.Socket) {
 		log.Errorf("MC websocket出现错误: %s", err)
+		setEndpointLastError(ep, err.Error())
 		if !socket.IsConnected {
 			pa.tryReconnect(*pa.Socket)
 		}
 	}
 	socket.OnDisconnected = func(err error, socket gowebsocket.Socket) {
+		if !pa.EndPoint.Enable {
+			return
+		}
+		setEndpointLastError(ep, "与MC服务器断开连接")
 		log.Errorf("与MC服务器断开连接")
 		pa.tryReconnect(*pa.Socket)
 	}
@@ -174,6 +183,8 @@ func (pa *PlatformAdapterMinecraft) DoRelogin() bool {
 func (pa *PlatformAdapterMinecraft) SetEnable(enable bool) {
 	log := pa.EndPoint.Session.Parent.Logger
 	if enable {
+		pa.EndPoint.Enable = true
+		pa.EndPoint.State = StateConnecting
 		log.Infof("MC server 连接中")
 		if pa.Socket != nil && pa.Socket.IsConnected {
 			pa.Reconnecting = true
@@ -192,6 +203,8 @@ func (pa *PlatformAdapterMinecraft) SetEnable(enable bool) {
 			pa.Reconnecting = false
 		}
 	} else {
+		pa.EndPoint.Enable = false
+		pa.EndPoint.State = StateDisconnected
 		pa.Reconnecting = true
 		if pa.Socket != nil && pa.Socket.IsConnected {
 			pa.Socket.Close()

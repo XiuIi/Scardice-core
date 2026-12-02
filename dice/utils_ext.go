@@ -3,10 +3,12 @@ package dice
 import (
 	"io"
 	"net/http"
+	"time"
 )
 
 func GetCloudContent(urls []string, etag string) (int, []byte, error) {
-	client := &http.Client{}
+	// 牌堆抽取可能持有读锁；云端请求必须有上限，避免长时间卡住 reload。
+	client := &http.Client{Timeout: 15 * time.Second}
 	for _, url := range urls {
 		req, err := http.NewRequest(http.MethodGet, url, http.NoBody)
 		if err != nil {

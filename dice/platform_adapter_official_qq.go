@@ -35,6 +35,7 @@ import (
 	"github.com/sealdice/botgo/dto"
 	"github.com/sealdice/botgo/dto/keyboard"
 	qqapi "github.com/sealdice/botgo/openapi"
+	botgoLocal "github.com/sealdice/botgo/sessions/local"
 	qqtoken "github.com/sealdice/botgo/token"
 	ds "github.com/sealdice/dicescript"
 	"golang.org/x/oauth2"
@@ -545,6 +546,7 @@ func (pa *PlatformAdapterOfficialQQ) markOfficialQQReady(ctx context.Context, da
 	if !pa.setStateIfCurrent(ctx, true, StateConnected) {
 		return
 	}
+	setEndpointLastError(pa.EndPoint, "")
 	pa.clearQrLoginState()
 	if ep := pa.EndPoint; ep != nil && ep.Session != nil && ep.Session.Parent != nil {
 		d := ep.Session.Parent
@@ -1064,6 +1066,15 @@ func (pa *PlatformAdapterOfficialQQ) failConnectTransient(ctx context.Context) i
 	return 1
 }
 
+// newOfficialQQSessionManager 为每个官方 QQ 账号创建独立的 session manager，
+// 避免多个账号共用 botgo 默认全局 fatalChan/backoff 状态而互相影响。
+// 保留变量便于测试替换。
+var newOfficialQQSessionManager = func() qqbot.SessionManager {
+	return botgoLocal.New()
+}
+
+var _ qqbot.SessionManager = (*botgoLocal.ChanManager)(nil)
+
 func (pa *PlatformAdapterOfficialQQ) Serve() int {
 	log := pa.EndPoint.Session.Parent.Logger
 	// 用户已禁用/重登期间不能被后台退避循环重新拉起来。
@@ -1286,6 +1297,7 @@ func (pa *PlatformAdapterOfficialQQ) connect(ctx context.Context, probe *Officia
 			pa.closeOfficialQQEventQueueInstance(queue)
 			return 0
 		}
+		setEndpointLastError(pa.EndPoint, "")
 
 		go func() {
 			log.Infof("official qq webhook: 监听地址 %s%s", addr, pa.WebhookPath)
@@ -1305,6 +1317,7 @@ func (pa *PlatformAdapterOfficialQQ) connect(ctx context.Context, probe *Officia
 				return
 			}
 			log.Error("official qq webhook服务器启动失败: ", err)
+			setEndpointLastError(pa.EndPoint, err.Error())
 			if pa.failSessionIfCurrent(ctx) {
 				pa.setDiceServing(false)
 				d.LastUpdatedTime = time.Now().Unix()
@@ -1321,7 +1334,7 @@ func (pa *PlatformAdapterOfficialQQ) connect(ctx context.Context, probe *Officia
 		return 0
 	}
 
-	manager := qqbot.NewSessionManager()
+	manager := newOfficialQQSessionManager()
 	pa.sessionMu.Lock()
 	pa.SessionManager = manager
 	pa.sessionMu.Unlock()
@@ -1331,6 +1344,11 @@ func (pa *PlatformAdapterOfficialQQ) connect(ctx context.Context, probe *Officia
 	if err != nil || ws == nil {
 		log.Error("official qq 获取 ws 接入点失败? ", err)
 		log.Error("official qq 提示：请确认在机器人后台配置 IP 白名单，并检查 AppID/AppSecret 是否正确")
+		if err != nil {
+			setEndpointLastError(pa.EndPoint, err.Error())
+		} else {
+			setEndpointLastError(pa.EndPoint, "获取 WS 接入点失败")
+		}
 		if isOfficialQQConnectAuthError(err) {
 			return pa.failConnect(ctx)
 		}

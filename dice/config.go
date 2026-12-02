@@ -193,6 +193,59 @@ type ConfigManager struct {
 	lock     sync.RWMutex
 }
 
+func (cm *ConfigManager) Snapshot() map[string]*PluginConfig {
+	cm.lock.RLock()
+	defer cm.lock.RUnlock()
+
+	snapshot := make(map[string]*PluginConfig, len(cm.Plugins))
+	for name, plugin := range cm.Plugins {
+		if plugin == nil {
+			snapshot[name] = nil
+			continue
+		}
+		cloned := &PluginConfig{
+			PluginName:        plugin.PluginName,
+			Configs:           make(map[string]*ConfigItem, len(plugin.Configs)),
+			OrderedConfigKeys: append([]string(nil), plugin.OrderedConfigKeys...),
+		}
+		for key, item := range plugin.Configs {
+			if item == nil {
+				cloned.Configs[key] = nil
+				continue
+			}
+			copied := *item
+			copied.DefaultValue = cloneConfigValue(item.DefaultValue)
+			copied.Value = cloneConfigValue(item.Value)
+			copied.Option = cloneConfigValue(item.Option)
+			cloned.Configs[key] = &copied
+		}
+		snapshot[name] = cloned
+	}
+	return snapshot
+}
+
+// cloneConfigValue 复制配置值的容器，避免序列化期间插件修改底层 slice/map。
+func cloneConfigValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case []string:
+		return append([]string(nil), v...)
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i := range v {
+			out[i] = cloneConfigValue(v[i])
+		}
+		return out
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, item := range v {
+			out[k] = cloneConfigValue(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 func NewConfigManager(filename string) *ConfigManager {
 	return &ConfigManager{
 		filename: filename,
@@ -2271,7 +2324,9 @@ func (d *Dice) loads() {
 		if len(d.CommandPrefix) == 0 {
 			d.CommandPrefix = DefaultConfig.CommandPrefix
 		}
+		d.LockDecks()
 		d.DeckList = dNew.DeckList
+		d.UnlockDecks()
 		var newDiceMasters []string
 		for _, i := range d.DiceMasters {
 			if i != "<平台,如QQ>:<帐号,如QQ号>" {
@@ -2414,7 +2469,9 @@ func (d *Dice) loads() {
 	} else {
 		d.Logger.Info("serve.yaml not found")
 		// 这里是没有加载到配置文件，所以写默认设置项
+		d.LockDecks()
 		d.DeckList = config.DeckList
+		d.UnlockDecks()
 		d.CommandPrefix = config.CommandPrefix
 		d.DiceMasters = config.DiceMasters
 		d.Config = config
@@ -2766,6 +2823,7 @@ func (d *Dice) Save(isAuto bool) {
 
 	configStartTime := time.Now()
 	if d.LastUpdatedTime != 0 {
+		deckListForSave := d.DeckListSnapshot()
 		totalConf := &struct {
 			// copy from Dice
 			ImSession     *IMSession  `jsbind:"imSession"     json:"-"             yaml:"imSession"`
@@ -2777,7 +2835,7 @@ func (d *Dice) Save(isAuto bool) {
 		}{
 			// 这些都是由于导出到 goja 无法拆分的字段
 			d.ImSession,
-			d.DeckList,
+			deckListForSave,
 			d.CommandPrefix,
 			d.DiceMasters,
 
@@ -2825,6 +2883,7 @@ func (d *Dice) Save(isAuto bool) {
 				d.DirtyGroups.Delete(groupID)
 				continue
 			}
+			groupSaveOK := true
 
 			if groupInfo.Players != nil {
 				groupInfo.Players.Range(func(key string, value *GroupPlayerInfo) bool {
@@ -2835,8 +2894,12 @@ func (d *Dice) Save(isAuto bool) {
 						value.UserID = key
 						value.GroupID = groupInfo.GroupID
 						value.UpdatedAt = now
-						_ = service.GroupPlayerInfoSave(d.DBOperator, (*model.GroupPlayerInfoBase)(value))
-						value.UpdatedAtTime = 0
+						if err := service.GroupPlayerInfoSave(d.DBOperator, (*model.GroupPlayerInfoBase)(value)); err != nil {
+							d.Logger.Warnf("保存玩家数据失败 %v : %v", value.UserID, err.Error())
+							groupSaveOK = false
+						} else {
+							value.UpdatedAtTime = 0
+						}
 					}
 					return true
 				})
@@ -2846,15 +2909,22 @@ func (d *Dice) Save(isAuto bool) {
 				groupSavedCount++
 				data, err := json.Marshal(groupInfo)
 				if err == nil {
-					err := service.GroupInfoSave(d.DBOperator, groupInfo.GroupID, groupInfo.UpdatedAtTime, data)
-					if err != nil {
+					if err := service.GroupInfoSave(d.DBOperator, groupInfo.GroupID, groupInfo.UpdatedAtTime, data); err != nil {
 						d.Logger.Warnf("保存群组数据失败 %v : %v", groupInfo.GroupID, err.Error())
+						groupSaveOK = false
+					} else {
+						groupInfo.UpdatedAtTime = 0
 					}
-					groupInfo.UpdatedAtTime = 0
+				} else {
+					d.Logger.Warnf("序列化群组数据失败 %v : %v", groupInfo.GroupID, err.Error())
+					groupSaveOK = false
 				}
 			}
 
-			d.DirtyGroups.Delete(groupID)
+			// 任一写入失败都保留 dirty，下一轮继续重试。
+			if groupSaveOK {
+				d.DirtyGroups.Delete(groupID)
+			}
 		}
 	}
 	groupDuration := time.Since(groupStartTime)

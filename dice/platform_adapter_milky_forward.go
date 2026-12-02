@@ -110,7 +110,12 @@ func (pa *PlatformAdapterMilky) recordForwardMessageSent(ctx *MsgContext, delive
 
 func (pa *PlatformAdapterMilky) SendGroupForwardMsg(ctx *MsgContext, groupID string, nodes []message.ForwardNode) bool {
 	log := zap.S().Named(logger.LogKeyAdapter)
-	if pa == nil || pa.IntentSession == nil {
+	if pa == nil {
+		log.Error("Failed to send Milky group forward message: session unavailable")
+		return false
+	}
+	session := pa.milkySession()
+	if session == nil {
 		log.Error("Failed to send Milky group forward message: session unavailable")
 		return false
 	}
@@ -130,7 +135,7 @@ func (pa *PlatformAdapterMilky) SendGroupForwardMsg(ctx *MsgContext, groupID str
 		doSleepQQ(ctx)
 	}
 	elements := []milky.IMessageElement{forward}
-	ret, err := pa.IntentSession.SendGroupMessage(id, &elements)
+	ret, err := session.SendGroupMessage(id, &elements)
 	if err != nil {
 		log.Errorf("Failed to send group forward message to %s: %v", groupID, err)
 		return false
@@ -147,7 +152,12 @@ func (pa *PlatformAdapterMilky) SendGroupForwardMsg(ctx *MsgContext, groupID str
 
 func (pa *PlatformAdapterMilky) SendPrivateForwardMsg(ctx *MsgContext, userID string, nodes []message.ForwardNode) bool {
 	log := zap.S().Named(logger.LogKeyAdapter)
-	if pa == nil || pa.IntentSession == nil {
+	if pa == nil {
+		log.Error("Failed to send Milky private forward message: session unavailable")
+		return false
+	}
+	session := pa.milkySession()
+	if session == nil {
 		log.Error("Failed to send Milky private forward message: session unavailable")
 		return false
 	}
@@ -167,7 +177,7 @@ func (pa *PlatformAdapterMilky) SendPrivateForwardMsg(ctx *MsgContext, userID st
 		doSleepQQ(ctx)
 	}
 	elements := []milky.IMessageElement{forward}
-	ret, err := pa.IntentSession.SendPrivateMessage(id, &elements)
+	ret, err := session.SendPrivateMessage(id, &elements)
 	if err != nil {
 		log.Errorf("Failed to send private forward message to %s: %v", userID, err)
 		return false

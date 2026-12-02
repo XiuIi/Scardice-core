@@ -304,7 +304,7 @@ func TestShouldDismissRequireOwnerConfirmMilkyRoleNormalization(t *testing.T) {
 			session, _, cleanup := newMilkyRESTHarness(t, tt.role, "", tt.groupQQID, tt.userQQID)
 			defer cleanup()
 
-			pa := &PlatformAdapterMilky{IntentSession: session}
+			pa := &PlatformAdapterMilky{intentSession: session}
 			ctx := &MsgContext{EndPoint: &EndPointInfo{EndPointInfoBase: EndPointInfoBase{UserID: userID, Platform: "QQ", ProtocolType: "milky"}, Adapter: pa}}
 
 			needConfirm, checked, detail := shouldDismissRequireOwnerConfirm(ctx, groupID)
@@ -331,7 +331,7 @@ func newMilkyQuitCommandTestContext(t *testing.T, d *Dice, senderID, groupID, gr
 		EndPointInfoBase: EndPointInfoBase{UserID: testMilkyBotUserID, Platform: "QQ", ProtocolType: "milky", Nickname: "MilkyBot"},
 	}
 	pa.EndPoint = ep
-	pa.IntentSession = session
+	pa.replaceMilkySession(session)
 	ep.Adapter = pa
 	ep.BindRuntime(d.ImSession)
 
@@ -381,7 +381,7 @@ func TestDismissMilkyLookupErrorFallsBackToSafetyConfirmation(t *testing.T) {
 	pa := &PlatformAdapterMilky{}
 	ep := &EndPointInfo{EndPointInfoBase: EndPointInfoBase{UserID: "QQ:10020", Platform: "QQ", ProtocolType: "milky", Nickname: "MilkyBot"}}
 	pa.EndPoint = ep
-	pa.IntentSession = session
+	pa.replaceMilkySession(session)
 	ep.Adapter = pa
 	ep.BindRuntime(d.ImSession)
 
@@ -423,7 +423,7 @@ func TestShouldDismissRequireOwnerConfirmMilkyEmptyRole(t *testing.T) {
 	session, _, cleanup := newMilkyRESTHarness(t, "", "", 2008, 10004)
 	defer cleanup()
 
-	pa := &PlatformAdapterMilky{IntentSession: session}
+	pa := &PlatformAdapterMilky{intentSession: session}
 	ctx := &MsgContext{EndPoint: &EndPointInfo{EndPointInfoBase: EndPointInfoBase{UserID: "QQ:10004", Platform: "QQ", ProtocolType: "milky"}, Adapter: pa}}
 
 	needConfirm, checked, detail := shouldDismissRequireOwnerConfirm(ctx, "QQ-Group:2008")

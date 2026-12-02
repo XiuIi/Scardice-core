@@ -21,6 +21,13 @@ type PlatformAdapterDingTalk struct {
 	IntentSession *dingtalk.Session `json:"-"           yaml:"-"`
 	sessionMu     sync.RWMutex
 	sessionOpened bool
+
+	serveMu      sync.Mutex
+	serveRunning bool
+}
+
+func (pa *PlatformAdapterDingTalk) startServe() {
+	startAdapterServeLoop(pa.EndPoint, &pa.serveMu, &pa.serveRunning, "DingTalk", pa.Serve)
 }
 
 func (pa *PlatformAdapterDingTalk) DoRelogin() bool {
@@ -29,36 +36,28 @@ func (pa *PlatformAdapterDingTalk) DoRelogin() bool {
 		return false
 	}
 	pa.EndPoint.Session.Parent.Logger.Infof("正在启用DingTalk服务……")
-	if err := pa.openSessionLocked(); err != nil {
-		pa.EndPoint.Session.Parent.Logger.Errorf("与DingTalk服务进行连接时出错:%s", err.Error())
-		pa.EndPoint.State = 3
-		pa.EndPoint.Enable = false
-		return false
-	}
-	pa.EndPoint.State = 1
 	pa.EndPoint.Enable = true
+	pa.EndPoint.State = StateConnecting
+	pa.startServe()
 	return true
 }
 
 func (pa *PlatformAdapterDingTalk) SetEnable(enable bool) {
 	if enable {
 		pa.EndPoint.Session.Parent.Logger.Infof("正在启用DingTalk服务……")
-		if err := pa.openSessionLocked(); err != nil {
-			pa.EndPoint.Session.Parent.Logger.Errorf("与DingTalk服务进行连接时出错:%s", err.Error())
-			pa.EndPoint.State = 3
-			pa.EndPoint.Enable = false
-			return
-		}
-		pa.EndPoint.State = 1
 		pa.EndPoint.Enable = true
+		pa.EndPoint.State = StateConnecting
+		pa.startServe()
 	} else {
 		if err := pa.closeSessionLocked(); err != nil {
 			pa.EndPoint.Session.Parent.Logger.Error("Dingtalk 断开连接失败: ", err)
-			return
 		}
-		pa.EndPoint.State = 0
+		pa.EndPoint.State = StateDisconnected
 		pa.EndPoint.Enable = false
 	}
+	d := pa.EndPoint.Session.Parent
+	d.LastUpdatedTime = time.Now().Unix()
+	d.Save(false)
 }
 
 func (pa *PlatformAdapterDingTalk) QuitGroup(ctx *MsgContext, id string) {
@@ -254,10 +253,12 @@ func (pa *PlatformAdapterDingTalk) Serve() int {
 
 	if err := session.Open(); err != nil {
 		pa.sessionOpened = false
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 
 	pa.sessionOpened = true
+	setEndpointLastError(pa.EndPoint, "")
 
 	logger.Info("Dingtalk 连接成功")
 	pa.EndPoint.State = 1

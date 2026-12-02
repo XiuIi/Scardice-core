@@ -44,7 +44,7 @@ func TestSNRolePolicyAllowsManagersAndFallsBackWhenRoleUnavailable(t *testing.T)
 
 			if !test.unsupported {
 				session, _, closeServer := newMilkyRESTHarness(t, test.role, test.apiError, groupQQID, botQQID)
-				adapter := &PlatformAdapterMilky{IntentSession: session}
+				adapter := &PlatformAdapterMilky{intentSession: session}
 				endpoint = &EndPointInfo{
 					EndPointInfoBase: EndPointInfoBase{UserID: botUserID, Platform: "QQ", ProtocolType: "milky"},
 					Adapter:          adapter,

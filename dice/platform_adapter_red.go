@@ -31,7 +31,7 @@ type PlatformAdapterRed struct {
 
 	Host       string `json:"host"       yaml:"host"`
 	Port       int    `json:"port"       yaml:"port"`
-	Token      string `json:"token"      yaml:"token"`
+	Token      string `json:"-"      yaml:"token"`
 	RedVersion string `json:"redVersion" yaml:"-"`
 
 	wsUrl   *url.URL
@@ -372,6 +372,7 @@ func (pa *PlatformAdapterRed) Serve() int {
 	if err != nil {
 		log.Error("dial:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	defer resp.Body.Close()
@@ -391,12 +392,14 @@ func (pa *PlatformAdapterRed) Serve() int {
 	if err != nil {
 		log.Error("auth failed:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	_, authRespData, err := conn.ReadMessage()
 	if err != nil {
 		log.Error("auth failed:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	var authResp RedPack[RedConnectResp]
@@ -404,6 +407,7 @@ func (pa *PlatformAdapterRed) Serve() int {
 	if err != nil {
 		log.Error("auth failed:", err)
 		pa.EndPoint.State = 3
+		setEndpointLastError(pa.EndPoint, err.Error())
 		return 1
 	}
 	log.Debugf("red auth resp:%+v", authResp)
@@ -412,6 +416,7 @@ func (pa *PlatformAdapterRed) Serve() int {
 	pa.httpUrl = &httpUrl
 	pa.RedVersion = authResp.Payload.Version
 	pa.EndPoint.State = 1
+	setEndpointLastError(ep, "")
 
 	// 获得用户信息
 	botInfo := pa.getBotInfo()
@@ -503,14 +508,22 @@ func (pa *PlatformAdapterRed) Serve() int {
 }
 
 func (pa *PlatformAdapterRed) DoRelogin() bool {
-	pa.EndPoint.Session.Parent.Logger.Infof("正在启用 red 连接……")
-	pa.EndPoint.State = 0
-	pa.EndPoint.Enable = false
+	log := pa.EndPoint.Session.Parent.Logger
+	log.Infof("正在启用 red 连接……")
+	d := pa.EndPoint.Session.Parent
+	e := pa.EndPoint
+	e.Enable = true
+	e.State = StateConnecting
 	if pa.conn != nil {
 		_ = pa.conn.Close()
+		pa.conn = nil
 	}
-	pa.conn = nil
-	return pa.Serve() == 0
+	if !pa.DiceServing {
+		go ServeQQ(d, e)
+	}
+	d.LastUpdatedTime = time.Now().Unix()
+	d.Save(false)
+	return true
 }
 
 func (pa *PlatformAdapterRed) SetEnable(enable bool) {
@@ -518,13 +531,13 @@ func (pa *PlatformAdapterRed) SetEnable(enable bool) {
 	e := pa.EndPoint
 	if enable {
 		e.Enable = true
-		pa.DiceServing = false
+		e.State = StateConnecting
 
-		if pa.conn == nil {
+		if !pa.DiceServing {
 			go ServeQQ(d, e)
 		}
 	} else {
-		e.State = 0
+		e.State = StateDisconnected
 		e.Enable = false
 		if pa.conn != nil {
 			_ = pa.conn.Close()
