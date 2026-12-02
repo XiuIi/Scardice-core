@@ -292,6 +292,27 @@ func collectOverviewBackup() overviewBackupInfo {
 	return info
 }
 
+func hasOverviewDataSubdir(dir string) bool {
+	// 不把 images 作为标记：data/default/images 这类用户自建目录会让单个骰子目录被误判为数据根。
+	for _, name := range []string{"default", "decks", "helpdoc"} {
+		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func overviewDataRoot(dataDirAbs string) string {
+	if hasOverviewDataSubdir(dataDirAbs) {
+		return dataDirAbs
+	}
+	parent := filepath.Dir(dataDirAbs)
+	if hasOverviewDataSubdir(parent) {
+		return parent
+	}
+	return dataDirAbs
+}
+
 func collectOverviewStorage(dataDir string) overviewStorageInfo {
 	overviewStorageCache.mu.Lock()
 	defer overviewStorageCache.mu.Unlock()
@@ -300,43 +321,59 @@ func collectOverviewStorage(dataDir string) overviewStorageInfo {
 		return overviewStorageCache.data
 	}
 
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		dataDir = "data/default"
+	}
 	dataDirAbs, _ := filepath.Abs(dataDir)
-	dataRoot := filepath.Dir(dataDirAbs)
+	dataRoot := overviewDataRoot(dataDirAbs)
 
 	info := overviewStorageInfo{DataDir: dataDirAbs}
-	_ = filepath.WalkDir(dataRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil //nolint:nilerr // 跳过不可读条目，继续统计
-		}
-		if d.IsDir() {
+	if dataRoot == dataDirAbs && !hasOverviewDataSubdir(dataDirAbs) {
+		// 独立数据目录：只统计自身，不向上扫描父目录。
+		size := dirSizeAbs(dataDirAbs)
+		info.DefaultBytes = size
+		info.DataBytes = size
+	} else {
+		_ = filepath.WalkDir(dataRoot, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil //nolint:nilerr // 跳过不可读条目，继续统计
+			}
+			if d.IsDir() {
+				return nil
+			}
+			fileInfo, err := d.Info()
+			if err != nil {
+				return nil //nolint:nilerr // 跳过不可读条目，继续统计
+			}
+			size := fileInfo.Size()
+			info.DataBytes += size
+
+			rel, err := filepath.Rel(dataRoot, path)
+			if err != nil {
+				return nil //nolint:nilerr // 路径异常时跳过该条目
+			}
+			top := strings.Split(rel, string(os.PathSeparator))[0]
+			switch top {
+			case "default":
+				info.DefaultBytes += size
+			case "decks":
+				info.DecksBytes += size
+			case "images":
+				info.ImagesBytes += size
+			case "helpdoc":
+				info.HelpdocBytes += size
+			}
 			return nil
-		}
-		fileInfo, err := d.Info()
-		if err != nil {
-			return nil //nolint:nilerr // 跳过不可读条目，继续统计
-		}
-		size := fileInfo.Size()
-		info.DataBytes += size
+		})
+	}
 
-		rel, err := filepath.Rel(dataRoot, path)
-		if err != nil {
-			return nil //nolint:nilerr // 路径异常时跳过该条目
-		}
-		top := strings.Split(rel, string(os.PathSeparator))[0]
-		switch top {
-		case "default":
-			info.DefaultBytes += size
-		case "decks":
-			info.DecksBytes += size
-		case "images":
-			info.ImagesBytes += size
-		case "helpdoc":
-			info.HelpdocBytes += size
-		}
-		return nil
-	})
-
-	if fileInfo, err := os.Stat(filepath.Join(dataDirAbs, "data-logs.db")); err == nil {
+	logsDBPath := filepath.Join(dataDirAbs, "data-logs.db")
+	if _, err := os.Stat(logsDBPath); err != nil {
+		// DataDir 本身就是数据根时，日志库位于其 default 子目录。
+		logsDBPath = filepath.Join(dataRoot, "default", "data-logs.db")
+	}
+	if fileInfo, err := os.Stat(logsDBPath); err == nil {
 		info.LogsDBBytes = fileInfo.Size()
 	}
 	info.BackupsBytes = dirSizeAbs(dice.BackupDir)
