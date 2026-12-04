@@ -12,6 +12,16 @@ import (
 	textunicode "golang.org/x/text/encoding/unicode"
 )
 
+func TestDeckAIImportUsesConfiguredUploadLimit(t *testing.T) {
+	m := NewDeckAIManager(t.TempDir())
+	m.mu.Lock()
+	m.config.Limits.MaxUploadMB = 1
+	m.mu.Unlock()
+	if _, err := m.Import(strings.NewReader("x"), "x.txt", 2<<20); err == nil || !strings.Contains(err.Error(), "1MB") {
+		t.Fatalf("err = %v, want 1MB upload limit", err)
+	}
+}
+
 func importDeckAIString(t *testing.T, m *DeckAIManager, name, content string) (*DeckAIJob, error) {
 	t.Helper()
 	return m.Import(strings.NewReader(content), name, int64(len(content)))

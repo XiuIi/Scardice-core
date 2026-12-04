@@ -10,6 +10,25 @@ import (
 	"testing"
 )
 
+func TestBuildDeckAIParserUserMessageIncludesSizeAndInfoYaml(t *testing.T) {
+	message := buildDeckAIParserUserMessage(DeckAITransformInput{
+		Meta: map[string]any{
+			"filename": "x.txt",
+			"size":     int64(1234),
+			"encoding": "UTF-8",
+		},
+		SourceLines: 2,
+		InfoYaml:    "name: 测试牌堆\nauthor: 某人",
+		Sample:      "a",
+	})
+	if !strings.Contains(message, "大小：1234 字节") {
+		t.Fatalf("size missing or zero: %s", message)
+	}
+	if !strings.Contains(message, "info.yaml 摘要") || !strings.Contains(message, "name: 测试牌堆") {
+		t.Fatalf("info.yaml summary missing: %s", message)
+	}
+}
+
 func deckAITestChatResponse(content string) []byte {
 	body, _ := json.Marshal(map[string]any{
 		"choices": []any{map[string]any{

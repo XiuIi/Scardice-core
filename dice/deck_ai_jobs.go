@@ -115,6 +115,7 @@ type DeckAIJobSummary struct {
 	Model      *DeckAIJobModel `json:"model,omitempty"`
 	Stage      string          `json:"stage,omitempty"`
 	Error      string          `json:"error,omitempty"`
+	Attempts   int             `json:"attempts,omitempty"`
 	TokensIn   int             `json:"tokensIn,omitempty"`
 	TokensOut  int             `json:"tokensOut,omitempty"`
 }
@@ -142,6 +143,7 @@ func (j *DeckAIJob) Summary() *DeckAIJobSummary {
 		Model:      meta.Model,
 		Stage:      meta.Stage,
 		Error:      meta.Error,
+		Attempts:   meta.Attempts,
 		TokensIn:   meta.TokensIn,
 		TokensOut:  meta.TokensOut,
 	}

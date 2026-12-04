@@ -104,10 +104,24 @@ func (m *DeckAIManager) Convert(id string) (*DeckAIJobMeta, error) {
 	if err != nil {
 		return nil, err
 	}
+	limits := m.Snapshot().Limits
+	maxSourceBytes := limits.MaxSourceKB << 10
+	if maxSourceBytes <= 0 {
+		maxSourceBytes = deckAISandboxMaxSource
+	}
 	job.mu.Lock()
 	if job.Meta.Status != DeckAIJobStatusNeedAI {
 		job.mu.Unlock()
 		return nil, errors.New("当前任务不需要 AI 转换")
+	}
+	source, err := os.ReadFile(filepath.Join(job.Dir, "source.txt"))
+	if err != nil {
+		job.mu.Unlock()
+		return nil, errors.New("读取源文本失败")
+	}
+	if int64(len(source)) > maxSourceBytes {
+		job.mu.Unlock()
+		return nil, fmt.Errorf("源文本解码后超过 %dKB，无法 AI 转换，请重新导入更小的文件", maxSourceBytes>>10)
 	}
 	job.Meta.Status = DeckAIJobStatusQueued
 	job.Meta.Stage = ""
@@ -240,6 +254,11 @@ func (m *DeckAIManager) SelectCandidate(id string, index int) (*DeckAIJobMeta, e
 	if job == nil {
 		return nil, errors.New("任务不存在")
 	}
+	limits := m.Snapshot().Limits
+	maxSourceBytes := limits.MaxSourceKB << 10
+	if maxSourceBytes <= 0 {
+		maxSourceBytes = deckAISandboxMaxSource
+	}
 	job.mu.Lock()
 	if job.Meta.Status != DeckAIJobStatusNeedAI && job.Meta.Status != DeckAIJobStatusReady {
 		job.mu.Unlock()
@@ -260,14 +279,17 @@ func (m *DeckAIManager) SelectCandidate(id string, index int) (*DeckAIJobMeta, e
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(job.Dir, "source.txt"), text, 0o600); err != nil {
-		return nil, errors.New("保存源文本失败: " + err.Error())
-	}
 
 	job.mu.Lock()
 	defer job.mu.Unlock()
 	if job.Meta.Status != DeckAIJobStatusNeedAI && job.Meta.Status != DeckAIJobStatusReady {
 		return nil, errors.New("任务状态已变化，请刷新")
+	}
+	if !precheck.Ready && int64(len(text)) > maxSourceBytes {
+		return nil, fmt.Errorf("该候选解码后超过 %dKB，无法 AI 转换", maxSourceBytes>>10)
+	}
+	if err := os.WriteFile(filepath.Join(job.Dir, "source.txt"), text, 0o600); err != nil {
+		return nil, errors.New("保存源文本失败: " + err.Error())
 	}
 	job.Meta.CandidateIndex = index
 	job.Meta.Precheck = precheck
@@ -414,6 +436,18 @@ func (m *DeckAIManager) runJob(job *DeckAIJob) {
 	if sampleKB <= 0 {
 		sampleKB = deckAISampleDefaultKB
 	}
+	infoYaml := ""
+	if meta.Extra != nil {
+		if value, ok := meta.Extra["infoYaml"].(string); ok {
+			infoYaml = value
+		}
+	}
+	sandboxLimits := DeckAISandboxLimits{
+		MaxOutputBytes: int(limits.MaxOutputMB << 20),
+		TimeoutMS:      limits.ParserTimeoutSec * 1000,
+		MaxSourceBytes: int(limits.MaxSourceKB << 10),
+		MaxCodeBytes:   int(limits.MaxParserCodeKB << 10),
+	}
 	result, err := m.TransformDeck(ctx, resolved, DeckAITransformInput{
 		Source:      sourceText,
 		Sample:      BuildDeckAISample(sourceText, sampleKB),
@@ -424,7 +458,29 @@ func (m *DeckAIManager) runJob(job *DeckAIJob) {
 			"encoding": meta.Encoding,
 			"lines":    sourceLines,
 		},
-		Precheck: meta.Precheck,
+		Precheck:       meta.Precheck,
+		InfoYaml:       infoYaml,
+		SandboxLimits:  sandboxLimits,
+		MaxResultBytes: int(limits.MaxOutputMB << 20),
+		OnAttempt: func(attempt int, elapsed time.Duration, finishReason string, tokensIn, tokensOut int, attemptErr error) {
+			message := fmt.Sprintf("第 %d 次尝试：耗时 %s，finish_reason=%s，tokens %d/%d",
+				attempt, elapsed.Round(time.Millisecond), finishReason, tokensIn, tokensOut)
+			if attemptErr != nil {
+				message += "，错误: " + deckAITruncate(attemptErr.Error(), 512)
+			}
+			m.appendJobLog(job.ID, "%s", message)
+		},
+		OnParserCode: func(code string) {
+			_ = os.WriteFile(filepath.Join(job.Dir, "parser.js"), []byte(code), 0o600)
+		},
+		OnSandboxLogs: func(logs []string) {
+			for i, line := range logs {
+				if i >= 100 {
+					break
+				}
+				m.appendJobLog(job.ID, "[沙箱] %s", deckATruncateBytes(line, 2048))
+			}
+		},
 		OnStage: func(stage string) {
 			job.mu.Lock()
 			if job.Meta.Status == DeckAIJobStatusRunning {

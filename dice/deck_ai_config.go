@@ -201,14 +201,25 @@ func (m *DeckAIManager) load() {
 	}
 	var cfg DeckAIConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		m.configError = "配置文件解析失败，已使用默认配置: " + err.Error()
+		m.quarantineCorruptConfig("配置文件解析失败，已使用默认配置: " + err.Error())
 		return
 	}
 	if cfg.SchemaVersion > DeckAIConfigSchemaVersion {
-		m.configError = "配置文件版本过新，已使用默认配置"
+		m.quarantineCorruptConfig("配置文件版本过新，已使用默认配置")
 		return
 	}
 	m.config = sanitizeDeckAIConfig(&cfg)
+}
+
+// quarantineCorruptConfig 在无法解析配置时把原文件改名保留，避免后续保存
+// 用默认配置静默覆盖损坏文件。改名失败时仍保留 configError，交由用户处理。
+func (m *DeckAIManager) quarantineCorruptConfig(reason string) {
+	backup := m.configPath + ".corrupt-" + time.Now().Format("20060102-150405")
+	if err := os.Rename(m.configPath, backup); err != nil {
+		m.configError = reason + "；备份损坏配置失败: " + err.Error()
+		return
+	}
+	m.configError = reason + "；原文件已备份为 " + filepath.Base(backup)
 }
 
 func sanitizeDeckAIConfig(cfg *DeckAIConfig) *DeckAIConfig {
@@ -615,6 +626,8 @@ func (m *DeckAIManager) UpsertProvider(in DeckAIProviderInput) (*DeckAIConfigVie
 		next.Providers = append(next.Providers, target)
 	}
 
+	keyInput := strings.TrimSpace(in.APIKey)
+	keyChanged := in.ClearKey || (keyInput != "" && keyInput != target.APIKey)
 	changedEndpoint := target.BaseURL != baseURL || target.APIFormat != format
 	target.Name = name
 	target.BaseURL = baseURL
@@ -622,10 +635,10 @@ func (m *DeckAIManager) UpsertProvider(in DeckAIProviderInput) (*DeckAIConfigVie
 	target.TimeoutSec = timeout
 	if in.ClearKey {
 		target.APIKey = ""
-	} else if strings.TrimSpace(in.APIKey) != "" {
-		target.APIKey = strings.TrimSpace(in.APIKey)
+	} else if keyInput != "" {
+		target.APIKey = keyInput
 	}
-	if changedEndpoint {
+	if changedEndpoint || keyChanged {
 		target.ModelsCache = nil
 	}
 	if err := m.saveLocked(next); err != nil {

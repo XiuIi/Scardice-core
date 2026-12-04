@@ -244,6 +244,58 @@ func TestDeckAIConfigViewNeverContainsKey(t *testing.T) {
 	}
 }
 
+func TestDeckAIConfigKeyChangeClearsModelsCache(t *testing.T) {
+	m := NewDeckAIManager(t.TempDir())
+	view, err := m.UpsertProvider(DeckAIProviderInput{
+		Name:       "test",
+		BaseURL:    "https://example.com/v1",
+		APIKey:     "sk-one",
+		APIFormat:  "openai",
+		TimeoutSec: 120,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := view.Providers[0].ID
+
+	setCache := func() {
+		t.Helper()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, p := range m.config.Providers {
+			if p.ID == pid {
+				p.ModelsCache = &DeckAIModelsCache{Items: []string{"cached-model"}}
+			}
+		}
+		if err := m.saveLocked(m.config); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setCache()
+	view, err = m.UpsertProvider(DeckAIProviderInput{
+		ID: pid, Name: "test", BaseURL: "https://example.com/v1",
+		APIKey: "sk-one", APIFormat: "openai", TimeoutSec: 120,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Providers[0].ModelsCache == nil {
+		t.Fatal("unchanged key should keep models cache")
+	}
+
+	view, err = m.UpsertProvider(DeckAIProviderInput{
+		ID: pid, Name: "test", BaseURL: "https://example.com/v1",
+		APIKey: "sk-two", APIFormat: "openai", TimeoutSec: 120,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Providers[0].ModelsCache != nil {
+		t.Fatal("changing key should clear models cache")
+	}
+}
+
 func TestDeckAIConfigCorruptFileDoesNotCrashOrOverwrite(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
@@ -259,12 +311,35 @@ func TestDeckAIConfigCorruptFileDoesNotCrashOrOverwrite(t *testing.T) {
 	if !view.Enabled || len(view.Providers) != 0 {
 		t.Fatalf("corrupt config should fall back to defaults, got %+v", view)
 	}
-	after, err := os.ReadFile(path)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt config should be renamed away, stat err = %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupPath := ""
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "config.yaml.corrupt-") {
+			backupPath = filepath.Join(dir, entry.Name())
+			break
+		}
+	}
+	if backupPath == "" {
+		t.Fatal("corrupt config backup not found")
+	}
+	after, err := os.ReadFile(backupPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(after) != string(broken) {
-		t.Fatal("corrupt config file must not be overwritten on load")
+		t.Fatal("corrupt config backup content changed")
+	}
+	if _, err := m.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("saving after corrupt load should create a fresh config: %v", err)
 	}
 }
 

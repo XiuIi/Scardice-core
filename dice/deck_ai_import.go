@@ -29,6 +29,7 @@ const (
 	deckAIEntryMaxCount     = 200
 	deckAIArchiveMaxDepth   = 8
 	deckAICandidateMaxBytes = 2 << 20
+	deckAIInfoYamlMaxBytes  = 4 << 10
 )
 
 var errDeckAINotText = errors.New("不是文本文件")
@@ -44,8 +45,21 @@ func newDeckAIJobID() (string, error) {
 // Import 同步完成保存、解包、候选扫描和本地预检。
 // 成功返回的 job 已经写入 jobs/<id>/meta.json；失败时整个临时目录会被删除。
 func (m *DeckAIManager) Import(r io.Reader, filename string, declaredSize int64) (*DeckAIJob, error) {
-	if declaredSize > deckAIUploadMaxBytes {
-		return nil, errors.New("文件超过 32MB")
+	limits := m.Snapshot().Limits
+	maxUploadBytes := limits.MaxUploadMB << 20
+	if maxUploadBytes <= 0 {
+		maxUploadBytes = deckAIUploadMaxBytes
+	}
+	maxExtractedBytes := limits.MaxExtractedMB << 20
+	if maxExtractedBytes <= 0 {
+		maxExtractedBytes = deckAIExtractedMaxBytes
+	}
+	maxSourceBytes := limits.MaxSourceKB << 10
+	if maxSourceBytes <= 0 {
+		maxSourceBytes = deckAICandidateMaxBytes
+	}
+	if declaredSize > maxUploadBytes {
+		return nil, fmt.Errorf("文件超过 %dMB", maxUploadBytes>>20)
 	}
 	jobID, err := newDeckAIJobID()
 	if err != nil {
@@ -67,7 +81,7 @@ func (m *DeckAIManager) Import(r io.Reader, filename string, declaredSize int64)
 	}()
 
 	sourcePath := filepath.Join(tmpDir, "source.raw")
-	sourceSize, err := writeDeckAISource(sourcePath, r)
+	sourceSize, err := writeDeckAISource(sourcePath, r, maxUploadBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -78,14 +92,14 @@ func (m *DeckAIManager) Import(r io.Reader, filename string, declaredSize int64)
 
 	var warnings []string
 	if isZip {
-		zipWarnings, err := extractDeckAIZip(sourcePath, filepath.Join(tmpDir, "bundle"))
+		zipWarnings, err := extractDeckAIZip(sourcePath, filepath.Join(tmpDir, "bundle"), maxExtractedBytes)
 		if err != nil {
 			return nil, err
 		}
 		warnings = append(warnings, zipWarnings...)
 	}
 
-	candidates, candidateWarnings, err := scanDeckAICandidates(tmpDir, isZip, filename)
+	candidates, candidateWarnings, err := scanDeckAICandidates(tmpDir, isZip, filename, maxSourceBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +118,7 @@ func (m *DeckAIManager) Import(r io.Reader, filename string, declaredSize int64)
 		}
 	}
 	if selected == nil {
-		return nil, errors.New("候选文件都超过 2MB，无法预检")
+		return nil, fmt.Errorf("候选文件都超过 %dKB，无法预检", maxSourceBytes>>10)
 	}
 
 	precheck, text, err := runDeckAIPrecheck(tmpDir, selected)
@@ -133,6 +147,9 @@ func (m *DeckAIManager) Import(r io.Reader, filename string, declaredSize int64)
 		Groups:         precheck.Groups,
 		Items:          precheck.Items,
 	}
+	if infoYaml := readDeckAIInfoYaml(tmpDir, selected); infoYaml != "" {
+		meta.Extra = map[string]any{"infoYaml": infoYaml}
+	}
 	if precheck.Ready {
 		meta.Status = DeckAIJobStatusReady
 		meta.ResultName = precheck.ResultName
@@ -159,12 +176,15 @@ func (m *DeckAIManager) Import(r io.Reader, filename string, declaredSize int64)
 	return job, nil
 }
 
-func writeDeckAISource(dst string, r io.Reader) (int64, error) {
+func writeDeckAISource(dst string, r io.Reader, maxBytes int64) (int64, error) {
+	if maxBytes <= 0 {
+		maxBytes = deckAIUploadMaxBytes
+	}
 	f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return 0, errors.New("保存上传文件失败: " + err.Error())
 	}
-	n, copyErr := io.Copy(f, io.LimitReader(r, deckAIUploadMaxBytes+1))
+	n, copyErr := io.Copy(f, io.LimitReader(r, maxBytes+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		return 0, errors.New("读取上传文件失败: " + copyErr.Error())
@@ -172,10 +192,32 @@ func writeDeckAISource(dst string, r io.Reader) (int64, error) {
 	if closeErr != nil {
 		return 0, errors.New("保存上传文件失败: " + closeErr.Error())
 	}
-	if n > deckAIUploadMaxBytes {
-		return 0, errors.New("文件超过 32MB")
+	if n > maxBytes {
+		return 0, fmt.Errorf("文件超过 %dMB", maxBytes>>20)
 	}
 	return n, nil
+}
+
+// readDeckAIInfoYaml 读取候选同目录或压缩包根目录的 info.yaml，供 AI 提示词
+// 保留标题、作者、版本等元数据。读取失败或为空时返回空字符串。
+func readDeckAIInfoYaml(jobTmpDir string, candidate *DeckAICandidate) string {
+	if candidate == nil || !strings.HasPrefix(candidate.Path, "bundle/") {
+		return ""
+	}
+	bundleDir := filepath.Join(jobTmpDir, "bundle")
+	candidatePath := filepath.Join(jobTmpDir, filepath.FromSlash(candidate.Path))
+	dirs := []string{filepath.Dir(candidatePath), bundleDir}
+	for _, dir := range dirs {
+		data, err := os.ReadFile(filepath.Join(dir, "info.yaml"))
+		if err != nil {
+			continue
+		}
+		text := deckATruncateBytes(string(data), deckAIInfoYamlMaxBytes)
+		if strings.TrimSpace(text) != "" {
+			return text
+		}
+	}
+	return ""
 }
 
 func isDeckAIZipFile(path string) (bool, error) {
@@ -199,7 +241,10 @@ func isDeckAIZipFile(path string) (bool, error) {
 	return false, nil
 }
 
-func extractDeckAIZip(zipPath, destDir string) ([]string, error) {
+func extractDeckAIZip(zipPath, destDir string, maxExtractedBytes int64) ([]string, error) {
+	if maxExtractedBytes <= 0 {
+		maxExtractedBytes = deckAIExtractedMaxBytes
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, errors.New("压缩包无法读取")
@@ -264,8 +309,8 @@ func extractDeckAIZip(zipPath, destDir string) ([]string, error) {
 			return nil, err
 		}
 		total += written
-		if total > deckAIExtractedMaxBytes {
-			return nil, errors.New("解压后超过 32MB")
+		if total > maxExtractedBytes {
+			return nil, fmt.Errorf("解压后超过 %dMB", maxExtractedBytes>>20)
 		}
 	}
 	if validEntries == 0 {
@@ -358,7 +403,10 @@ func shouldSkipDeckAIArchiveEntry(name string) bool {
 	return base == ".DS_Store" || strings.HasPrefix(base, "._")
 }
 
-func scanDeckAICandidates(jobTmpDir string, isZip bool, sourceName string) ([]*DeckAICandidate, []string, error) {
+func scanDeckAICandidates(jobTmpDir string, isZip bool, sourceName string, maxCandidateBytes int64) ([]*DeckAICandidate, []string, error) {
+	if maxCandidateBytes <= 0 {
+		maxCandidateBytes = deckAICandidateMaxBytes
+	}
 	type candidateFile struct {
 		rel  string
 		name string
@@ -409,12 +457,12 @@ func scanDeckAICandidates(jobTmpDir string, isZip bool, sourceName string) ([]*D
 		ext := strings.ToLower(path.Ext(f.name))
 		score := deckAICandidateScore(ext)
 		storedPath := deckAICandidateStoredPath(isZip, f.rel)
-		if f.size > deckAICandidateMaxBytes {
-			msg := fmt.Sprintf("%s 超过 2MB，不参与自动选择", f.name)
+		if f.size > maxCandidateBytes {
+			msg := fmt.Sprintf("%s 超过 %dKB，不参与自动选择", f.name, maxCandidateBytes>>10)
 			warnings = append(warnings, msg)
 			candidates = append(candidates, &DeckAICandidate{
 				Path: storedPath, Name: f.name, Size: f.size, Ext: ext,
-				Score: score, TooLarge: true, Warning: "超过 2MB",
+				Score: score, TooLarge: true, Warning: fmt.Sprintf("超过 %dKB", maxCandidateBytes>>10),
 			})
 			continue
 		}

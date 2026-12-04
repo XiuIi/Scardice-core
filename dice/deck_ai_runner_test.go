@@ -60,6 +60,39 @@ func waitDeckAIJobStatus(t *testing.T, m *DeckAIManager, id string, want ...stri
 	return nil
 }
 
+func TestDeckAIConvertRejectsOversizeDecodedSource(t *testing.T) {
+	m := newDeckAITestManager(t)
+	setupDeckAITestModel(t, m, "http://127.0.0.1:1/v1")
+	id, err := newDeckAIJobID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(m.jobsDir, id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source := bytes.Repeat([]byte("a"), deckAISandboxMaxSource+1)
+	if err := os.WriteFile(filepath.Join(dir, "source.txt"), source, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	meta := &DeckAIJobMeta{
+		ID: id, Status: DeckAIJobStatusNeedAI, CreatedAt: now, UpdatedAt: now,
+		SourceName: "big.txt", SourceSize: int64(len(source)),
+		Candidates: []*DeckAICandidate{{Index: 0, Name: "big.txt", Path: "source.txt"}},
+	}
+	if err := writeDeckAIJobMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	m.jobsMu.Lock()
+	m.jobs[id] = &DeckAIJob{ID: id, Dir: dir, Meta: meta}
+	m.jobsMu.Unlock()
+
+	if _, err := m.Convert(id); err == nil || !strings.Contains(err.Error(), "2048KB") {
+		t.Fatalf("err = %v, want decoded source limit", err)
+	}
+}
+
 func TestDeckAIConvertRunsToDone(t *testing.T) {
 	useDeckAISandboxTestSpawn(t)
 	srv := newDeckAITestChatServer(t, deckAITestParser)

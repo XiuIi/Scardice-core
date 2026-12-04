@@ -23,6 +23,8 @@ const (
 type DeckAISandboxLimits struct {
 	MaxOutputBytes int `json:"maxOutputBytes"`
 	TimeoutMS      int `json:"timeoutMs"`
+	MaxSourceBytes int `json:"maxSourceBytes,omitempty"`
+	MaxCodeBytes   int `json:"maxCodeBytes,omitempty"`
 }
 
 type DeckAISandboxInput struct {
@@ -55,11 +57,19 @@ func RunDeckAISandbox(ctx context.Context, input DeckAISandboxInput) (*DeckAISan
 	if len(input.Code) == 0 {
 		return nil, errors.New("解析器代码为空")
 	}
-	if len(input.Code) > deckAISandboxMaxCodeBytes {
-		return nil, errors.New("解析器代码超过 64KB")
+	maxCodeBytes := input.Limits.MaxCodeBytes
+	if maxCodeBytes <= 0 {
+		maxCodeBytes = deckAISandboxMaxCodeBytes
 	}
-	if len(input.Source) > deckAISandboxMaxSource {
-		return nil, errors.New("源文本超过 2MB")
+	maxSourceBytes := input.Limits.MaxSourceBytes
+	if maxSourceBytes <= 0 {
+		maxSourceBytes = deckAISandboxMaxSource
+	}
+	if len(input.Code) > maxCodeBytes {
+		return nil, fmt.Errorf("解析器代码超过 %dKB", maxCodeBytes>>10)
+	}
+	if len(input.Source) > maxSourceBytes {
+		return nil, fmt.Errorf("源文本超过 %dKB", maxSourceBytes>>10)
 	}
 	if input.Limits.MaxOutputBytes <= 0 {
 		input.Limits.MaxOutputBytes = deckAISandboxMaxOutput
@@ -76,7 +86,11 @@ func RunDeckAISandbox(ctx context.Context, input DeckAISandboxInput) (*DeckAISan
 		return nil, err
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(ctx, deckAISandboxHardTimeout)
+	hardTimeout := deckAISandboxHardTimeout
+	if input.Limits.TimeoutMS > 0 {
+		hardTimeout = time.Duration(input.Limits.TimeoutMS)*time.Millisecond + 2*time.Second
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, hardTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(timeoutCtx, exe, args...)
 	cmd.Cancel = func() error {
@@ -84,7 +98,7 @@ func RunDeckAISandbox(ctx context.Context, input DeckAISandboxInput) (*DeckAISan
 	}
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = bytes.NewReader(payload)
-	stdout := &deckAILimitedBuffer{limit: deckAISandboxMaxOutput}
+	stdout := &deckAILimitedBuffer{limit: input.Limits.MaxOutputBytes}
 	stderr := &deckAITailBuffer{limit: deckAISandboxMaxStderr}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

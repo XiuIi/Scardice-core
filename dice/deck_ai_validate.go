@@ -40,9 +40,14 @@ type DeckAIValidatedDeck struct {
 
 // ValidateDeckAIDeck 严格校验沙箱返回值，再走一遍 Dice! 解析器。
 // 非字符串条目直接拒绝，不交给 tryParseDiceE 静默过滤。
-func ValidateDeckAIDeck(deck map[string]any) (*DeckAIValidatedDeck, error) {
+// maxBytes 可选，用于覆盖默认 20MB 结果上限。
+func ValidateDeckAIDeck(deck map[string]any, maxBytes ...int) (*DeckAIValidatedDeck, error) {
 	if deck == nil {
 		return nil, errors.New("解析器没有返回牌堆对象")
+	}
+	maxResultBytes := 20 << 20
+	if len(maxBytes) > 0 && maxBytes[0] > 0 {
+		maxResultBytes = maxBytes[0]
 	}
 	out := map[string][]string{}
 	groupCount := 0
@@ -100,7 +105,7 @@ func ValidateDeckAIDeck(deck map[string]any) (*DeckAIValidatedDeck, error) {
 		}
 		out[name] = list
 	}
-	if hasKeys {
+	if hasKeys && len(keys) > 0 {
 		for _, key := range keys {
 			if _, ok := out[key]; !ok {
 				return nil, fmt.Errorf("_keys 引用的牌组不存在: %s", key)
@@ -113,8 +118,8 @@ func ValidateDeckAIDeck(deck map[string]any) (*DeckAIValidatedDeck, error) {
 	if err != nil {
 		return nil, errors.New("序列化牌堆失败")
 	}
-	if len(encoded) > 20<<20 {
-		return nil, errors.New("结果超过 20MB")
+	if len(encoded) > maxResultBytes {
+		return nil, fmt.Errorf("结果超过 %dMB", maxResultBytes>>20)
 	}
 	info := newDeckAIDeckInfo()
 	if err := tryParseDiceE(encoded, info, false); err != nil {
@@ -161,6 +166,10 @@ func normalizeDeckAIKeys(deck map[string]any) ([]string, bool, error) {
 		}
 		seen[key] = true
 		out = append(out, key)
+	}
+	if len(out) == 0 {
+		// 空 _keys 会让 Dice! 把所有组标记为不可见，按未声明处理。
+		return nil, false, nil
 	}
 	return out, true, nil
 }

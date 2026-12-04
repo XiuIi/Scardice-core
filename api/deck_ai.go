@@ -232,12 +232,18 @@ func deckAIImport(c echo.Context) error {
 	if m == nil {
 		return deckAIError(c, "AI 转换未初始化")
 	}
-	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, deckAIImportRequestMaxBytes)
+	limits := m.Snapshot().Limits
+	maxUploadMB := limits.MaxUploadMB
+	if maxUploadMB <= 0 {
+		maxUploadMB = 32
+	}
+	requestMaxBytes := maxUploadMB<<20 + 2<<20
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, requestMaxBytes)
 	file, header, err := c.Request().FormFile("file")
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			return deckAIError(c, "文件超过 32MB")
+			return deckAIError(c, fmt.Sprintf("文件超过 %dMB", maxUploadMB))
 		}
 		return deckAIError(c, "请选择要上传的文件")
 	}

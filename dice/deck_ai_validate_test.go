@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+func TestValidateDeckAIDeckDropsEmptyKeys(t *testing.T) {
+	result, err := ValidateDeckAIDeck(map[string]any{
+		"roll":  []any{"1d100"},
+		"_keys": []any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(result.JSON), `"_keys"`) {
+		t.Fatalf("empty _keys should be dropped: %s", result.JSON)
+	}
+	info := newDeckAIDeckInfo()
+	if err := tryParseDiceE(result.JSON, info, false); err != nil {
+		t.Fatal(err)
+	}
+	if !info.Command["roll"] {
+		t.Fatal("group should stay visible when _keys is empty")
+	}
+}
+
 func TestValidateDeckAIDeckOK(t *testing.T) {
 	deck := map[string]any{
 		"roll":     []any{"1", "2"},

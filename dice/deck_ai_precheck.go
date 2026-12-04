@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -86,6 +87,7 @@ func runDeckAIPrecheck(jobTmpDir string, candidate *DeckAICandidate) (*DeckAIPre
 	report.Groups, report.Items = deckAICountItems(selectedInfo, selectedFormat)
 	report.ResultName, report.ResultExt = deckAIResultName(candidate.Name, selectedFormat)
 	report.Warnings = append(report.Warnings, deckAIPrecheckWarnings(selectedInfo, selectedFormat)...)
+	report.Warnings = append(report.Warnings, deckAIResourceWarnings(selectedInfo, selectedFormat, jobTmpDir, candidate)...)
 	return report, text, nil
 }
 
@@ -154,6 +156,80 @@ func deckAICountItems(info *DeckInfo, format string) (groups, items int) {
 }
 
 var deckAIItemRefPattern = regexp.MustCompile(`\{([^{}\r\n]{1,64})\}`)
+
+// 只检查常见的资源目录前缀，避免把普通文本误判成文件路径。
+var deckAIResourceRefPattern = regexp.MustCompile(`(?:^|[\s"'（(【\[{])((?:\./)?(?:assets|images|img|image|resources)/[^\s"'）)】\]}，。；、]+)`)
+
+// deckAIResourceWarnings 检查 zip 牌堆条目中引用的相对资源是否随包存在。
+// 单文件任务没有资源目录，直接跳过。
+func deckAIResourceWarnings(info *DeckInfo, format, jobDir string, candidate *DeckAICandidate) []string {
+	if info == nil || candidate == nil || !strings.HasPrefix(candidate.Path, "bundle/") {
+		return nil
+	}
+	bundleRoot := filepath.Join(jobDir, "bundle")
+	candidateDir := path.Dir(strings.TrimPrefix(candidate.Path, "bundle/"))
+	if candidateDir == "." {
+		candidateDir = ""
+	}
+	missing := map[string]bool{}
+	scanned := 0
+	for name, list := range info.DeckItems {
+		if format == "Dice!" && strings.HasPrefix(name, "_") {
+			continue
+		}
+		if format == "SinaNya" && deckAISinaNyaMetaKeys[name] {
+			continue
+		}
+		for _, item := range list {
+			if scanned > 20000 {
+				break
+			}
+			scanned++
+			for _, match := range deckAIResourceRefPattern.FindAllStringSubmatch(item, -1) {
+				ref := strings.TrimPrefix(strings.TrimSpace(match[1]), "./")
+				if ref == "" || missing[ref] {
+					continue
+				}
+				if deckAIResourceExists(bundleRoot, candidateDir, ref) {
+					continue
+				}
+				missing[ref] = true
+			}
+		}
+		if scanned > 20000 {
+			break
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(missing))
+	for name := range missing {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) > 5 {
+		names = names[:5]
+	}
+	return []string{"以下相对资源在压缩包中不存在: " + strings.Join(names, "、")}
+}
+
+func deckAIResourceExists(bundleRoot, candidateDir, ref string) bool {
+	rel := filepath.FromSlash(ref)
+	paths := []string{
+		filepath.Join(bundleRoot, candidateDir, rel),
+		filepath.Join(bundleRoot, rel),
+	}
+	for _, p := range paths {
+		if !isDeckAIPathInside(bundleRoot, p) {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
 
 func deckAIPrecheckWarnings(info *DeckInfo, format string) []string {
 	if info == nil {

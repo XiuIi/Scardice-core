@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -18,12 +19,18 @@ const (
 )
 
 type DeckAITransformInput struct {
-	Source      string
-	Meta        map[string]any
-	Sample      string
-	SourceLines int
-	Precheck    *DeckAIPrecheck
-	OnStage     func(string)
+	Source         string
+	Meta           map[string]any
+	Sample         string
+	SourceLines    int
+	Precheck       *DeckAIPrecheck
+	InfoYaml       string
+	SandboxLimits  DeckAISandboxLimits
+	MaxResultBytes int
+	OnStage        func(string)
+	OnAttempt      func(attempt int, elapsed time.Duration, finishReason string, tokensIn, tokensOut int, err error)
+	OnParserCode   func(code string)
+	OnSandboxLogs  func(logs []string)
 }
 
 type DeckAITransformResult struct {
@@ -57,6 +64,14 @@ func (m *DeckAIManager) TransformDeck(ctx context.Context, cfg *DeckAIResolvedCo
 	var lastErr error
 
 	for attempt := 0; attempt < 3; attempt++ {
+		started := time.Now()
+		finishReason := ""
+		tokensIn, tokensOut := 0, 0
+		reportAttempt := func(attemptErr error) {
+			if input.OnAttempt != nil {
+				input.OnAttempt(attempt+1, time.Since(started), finishReason, tokensIn, tokensOut, attemptErr)
+			}
+		}
 		var chatRes *deckAIChatResult
 		var err error
 		if attempt == 0 {
@@ -68,15 +83,20 @@ func (m *DeckAIManager) TransformDeck(ctx context.Context, cfg *DeckAIResolvedCo
 			chatRes, err = m.DeckAIChat(ctx, cfg, system, buildDeckAIRepairMessage(input, code, lastErr), deckAIParserMaxTokens)
 		}
 		if err != nil {
+			reportAttempt(err)
 			return nil, err
 		}
 		result.Attempts++
 		result.TokensIn += chatRes.TokensIn
 		result.TokensOut += chatRes.TokensOut
+		finishReason = chatRes.FinishReason
+		tokensIn = chatRes.TokensIn
+		tokensOut = chatRes.TokensOut
 
 		response, err := parseDeckAIParserResponse(chatRes.Content)
 		if err != nil {
 			lastErr = err
+			reportAttempt(err)
 			continue
 		}
 		if strings.TrimSpace(response.Code) == "" {
@@ -85,13 +105,18 @@ func (m *DeckAIManager) TransformDeck(ctx context.Context, cfg *DeckAIResolvedCo
 			} else {
 				lastErr = errors.New("模型没有返回解析器代码")
 			}
+			reportAttempt(lastErr)
 			break
 		}
 		if attempt > 0 && code != "" && response.Code == code {
 			lastErr = errors.New("模型返回了相同的代码")
+			reportAttempt(lastErr)
 			break
 		}
 		code = response.Code
+		if input.OnParserCode != nil {
+			input.OnParserCode(code)
+		}
 
 		if input.OnStage != nil {
 			input.OnStage(DeckAIStageRunningParser)
@@ -100,26 +125,29 @@ func (m *DeckAIManager) TransformDeck(ctx context.Context, cfg *DeckAIResolvedCo
 			Code:   code,
 			Source: input.Source,
 			Meta:   input.Meta,
-			Limits: DeckAISandboxLimits{
-				MaxOutputBytes: deckAISandboxMaxOutput,
-				TimeoutMS:      10000,
-			},
+			Limits: input.SandboxLimits,
 		})
 		if err != nil {
 			lastErr = err
+			reportAttempt(err)
 			continue
 		}
 		result.Logs = sandboxOut.Logs
+		if input.OnSandboxLogs != nil {
+			input.OnSandboxLogs(sandboxOut.Logs)
+		}
 		if !sandboxOut.OK {
 			lastErr = errors.New(sandboxOut.Error)
+			reportAttempt(lastErr)
 			continue
 		}
 		if input.OnStage != nil {
 			input.OnStage(DeckAIStageValidating)
 		}
-		validated, err := ValidateDeckAIDeck(sandboxOut.Deck)
+		validated, err := ValidateDeckAIDeck(sandboxOut.Deck, input.MaxResultBytes)
 		if err != nil {
 			lastErr = err
+			reportAttempt(err)
 			continue
 		}
 		result.DeckJSON = validated.JSON
@@ -130,6 +158,7 @@ func (m *DeckAIManager) TransformDeck(ctx context.Context, cfg *DeckAIResolvedCo
 		result.ParserCode = code
 		result.Warnings = append(result.Warnings, validated.Warnings...)
 		result.Warnings = append(result.Warnings, deckAISparseWarnings(input.SourceLines, validated.Items)...)
+		reportAttempt(nil)
 		return result, nil
 	}
 
@@ -156,36 +185,52 @@ func (m *DeckAIManager) transformDeckDirect(
 		input.OnStage(DeckAIStageCallingModel)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		started := time.Now()
+		finishReason := ""
+		tokensIn, tokensOut := 0, 0
+		reportAttempt := func(attemptErr error) {
+			if input.OnAttempt != nil {
+				input.OnAttempt(attempt+1, time.Since(started), finishReason, tokensIn, tokensOut, attemptErr)
+			}
+		}
 		user := input.Source
 		if attempt > 0 {
 			user = buildDeckAIDirectRepairMessage(input.Source, lastOutput, lastErr)
 		}
 		chatRes, err := m.DeckAIChat(ctx, cfg, system, user, deckAIDirectMaxTokens)
 		if err != nil {
+			reportAttempt(err)
 			return nil, err
 		}
 		result.Attempts++
 		result.TokensIn += chatRes.TokensIn
 		result.TokensOut += chatRes.TokensOut
+		finishReason = chatRes.FinishReason
+		tokensIn = chatRes.TokensIn
+		tokensOut = chatRes.TokensOut
 		lastOutput = chatRes.Content
 
 		text, err := extractDeckAIJSON(chatRes.Content)
 		if err != nil {
 			lastErr = err
+			reportAttempt(err)
 			continue
 		}
 		var deck map[string]any
 		if err := json.Unmarshal([]byte(text), &deck); err != nil {
 			lastErr = errors.New("模型返回的不是 JSON 对象")
+			reportAttempt(lastErr)
 			continue
 		}
 		if message, ok := deck["error"].(string); ok && len(deck) == 1 {
 			lastErr = errors.New(message)
+			reportAttempt(lastErr)
 			continue
 		}
-		validated, err := ValidateDeckAIDeck(deck)
+		validated, err := ValidateDeckAIDeck(deck, input.MaxResultBytes)
 		if err != nil {
 			lastErr = err
+			reportAttempt(err)
 			continue
 		}
 		result.DeckJSON = validated.JSON
@@ -195,6 +240,7 @@ func (m *DeckAIManager) transformDeckDirect(
 		result.Items = validated.Items
 		result.Warnings = append(result.Warnings, validated.Warnings...)
 		result.Warnings = append(result.Warnings, deckAISparseWarnings(input.SourceLines, validated.Items)...)
+		reportAttempt(nil)
 		return result, nil
 	}
 	return nil, fmt.Errorf("AI 直出失败: %v", lastErr)
@@ -209,14 +255,14 @@ const deckAIDirectSystemPrompt = `你是 Dice! 牌堆格式转换器。把源文
 func buildDeckAIParserUserMessage(input DeckAITransformInput) string {
 	var builder strings.Builder
 	filename := ""
-	size := 0
+	size := "0"
 	encoding := ""
 	if input.Meta != nil {
 		if value, ok := input.Meta["filename"].(string); ok {
 			filename = value
 		}
-		if value, ok := input.Meta["size"].(int); ok {
-			size = value
+		if value, ok := input.Meta["size"]; ok {
+			size = fmt.Sprint(value)
 		}
 		if value, ok := input.Meta["encoding"].(string); ok {
 			encoding = value
@@ -225,12 +271,17 @@ func buildDeckAIParserUserMessage(input DeckAITransformInput) string {
 	builder.WriteString("文件名：")
 	builder.WriteString(filename)
 	builder.WriteString("\n大小：")
-	builder.WriteString(strconv.Itoa(size))
+	builder.WriteString(size)
 	builder.WriteString(" 字节\n编码：")
 	builder.WriteString(encoding)
 	builder.WriteString("\n行数：")
 	builder.WriteString(strconv.Itoa(input.SourceLines))
 	builder.WriteString("\n")
+	if strings.TrimSpace(input.InfoYaml) != "" {
+		builder.WriteString("info.yaml 摘要：\n<<<\n")
+		builder.WriteString(deckATruncateBytes(input.InfoYaml, deckAIInfoYamlMaxBytes))
+		builder.WriteString("\n>>>\n")
+	}
 	if input.Precheck != nil && len(input.Precheck.Attempts) > 0 {
 		builder.WriteString("本地预检失败摘要：\n")
 		for _, attempt := range input.Precheck.Attempts {
