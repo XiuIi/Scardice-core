@@ -280,6 +280,10 @@ func fixTimezone() {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "__deck_ai_sandbox" {
+		// AI 解析器沙箱子进程：必须在 flag 解析、日志和数据库初始化之前退出。
+		os.Exit(dice.RunDeckAISandboxChild(os.Stdin, os.Stdout, os.Stderr))
+	}
 	var opts struct {
 		Version                bool   `description:"显示版本号"                                                           long:"version"`
 		Install                bool   `description:"安装为系统服务"                                                         long:"install"          short:"i"`
@@ -421,6 +425,7 @@ func main() {
 	diceManager := &dice.DiceManager{
 		Operator: operator,
 	}
+	diceManager.DeckAI = dice.NewDeckAIManager(filepath.Join(".", "data", "deck_ai"))
 
 	if opts.ContainerMode {
 		log.Info("当前为容器模式，内置适配器与更新功能已被禁用")

@@ -813,6 +813,30 @@ func Bind(e *echo.Echo, _myDice *dice.DiceManager) {
 	e.POST(prefix+"/deck/check_update", deckCheckUpdate)
 	e.POST(prefix+"/deck/update", deckUpdate)
 
+	// AI 牌堆转换
+	writableDeckAI := deckAIWritableMiddleware
+	e.GET(prefix+"/deck/ai/config", deckAIConfigGet)
+	e.POST(prefix+"/deck/ai/config", deckAIConfigSet, writableDeckAI)
+	e.POST(prefix+"/deck/ai/providers", deckAIProviderUpsert, writableDeckAI)
+	e.DELETE(prefix+"/deck/ai/providers/:pid", deckAIProviderDelete, writableDeckAI)
+	e.POST(prefix+"/deck/ai/providers/:pid/clearKey", deckAIProviderClearKey, writableDeckAI)
+	e.POST(prefix+"/deck/ai/providers/:pid/test", deckAIProviderTest, writableDeckAI)
+	e.GET(prefix+"/deck/ai/providers/:pid/models", deckAIProviderModels)
+	e.POST(prefix+"/deck/ai/presets", deckAIPresetUpsert, writableDeckAI)
+	e.POST(prefix+"/deck/ai/presets/:mid/activate", deckAIPresetActivate, writableDeckAI)
+	e.DELETE(prefix+"/deck/ai/presets/:mid", deckAIPresetDelete, writableDeckAI)
+	e.POST(prefix+"/deck/ai/import", deckAIImport, writableDeckAI)
+	e.GET(prefix+"/deck/ai/prompt", deckAIPrompt)
+	e.GET(prefix+"/deck/ai/jobs", deckAIJobs)
+	e.GET(prefix+"/deck/ai/jobs/:id", deckAIJobGet)
+	e.DELETE(prefix+"/deck/ai/jobs/:id", deckAIJobDelete, writableDeckAI)
+	e.POST(prefix+"/deck/ai/jobs/:id/candidate", deckAIJobCandidate, writableDeckAI)
+	e.POST(prefix+"/deck/ai/jobs/:id/convert", deckAIJobConvert, writableDeckAI)
+	e.POST(prefix+"/deck/ai/jobs/:id/cancel", deckAIJobCancel, writableDeckAI)
+	e.POST(prefix+"/deck/ai/jobs/:id/retry", deckAIJobRetry, writableDeckAI)
+	e.GET(prefix+"/deck/ai/jobs/:id/file", deckAIJobFile)
+	e.GET(prefix+"/deck/ai/jobs/:id/bundle", deckAIJobBundle)
+
 	e.POST(prefix+"/dice/upgrade", upgrade)
 
 	e.POST(prefix+"/force_stop", forceStop)

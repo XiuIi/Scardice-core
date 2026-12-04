@@ -59,6 +59,9 @@ type DiceManager struct { //nolint:revive
 	AccessTokens   SyncMap[string, bool]
 	IsReady        bool
 
+	// DeckAI 是 AI 牌堆转换的全局管理器，数据目录为 data/deck_ai。
+	DeckAI *DeckAIManager `yaml:"-" json:"-"`
+
 	// AssetImageToken 是 /assets-img/:token/* 静态路由的鉴权 token。
 	// 启动时生成一次，进程生命周期内固定
 	AssetImageToken string `yaml:"-" json:"-"`
