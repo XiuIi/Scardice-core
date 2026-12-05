@@ -218,6 +218,39 @@ func TestDeckAIChatTokenLimitFallback(t *testing.T) {
 	}
 }
 
+func TestDeckAIChatCompletionTokensFallback(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch calls.Add(1) {
+		case 1:
+			if _, ok := body["max_tokens"]; !ok {
+				t.Error("first request should use max_tokens")
+			}
+			http.Error(w, "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.", http.StatusBadRequest)
+		default:
+			if _, ok := body["max_completion_tokens"]; !ok {
+				t.Error("fallback request should use max_completion_tokens")
+			}
+			if _, ok := body["max_tokens"]; ok {
+				t.Error("fallback request must not use max_tokens")
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	m := NewDeckAIManager(t.TempDir())
+	result, err := m.DeckAIChat(context.Background(), testDeckAIChatConfig(srv.URL+"/v1", "openai"), "sys", "user", 16384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Content != "ok" {
+		t.Fatalf("content = %q", result.Content)
+	}
+}
+
 func TestDeckAIChatCancelledNotRetried(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

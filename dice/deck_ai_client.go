@@ -271,6 +271,18 @@ func deckAITokenLimitError(body string) bool {
 	return strings.Contains(lower, "max_tokens") || strings.Contains(lower, "max_completion_tokens")
 }
 
+func deckAIUseCompletionTokensError(body string) bool {
+	lower := strings.ToLower(body)
+	if !strings.Contains(lower, "max_completion_tokens") {
+		return false
+	}
+	return strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "use 'max_completion_tokens'") ||
+		strings.Contains(lower, "use \"max_completion_tokens\"") ||
+		strings.Contains(lower, "instead")
+}
+
 // DeckAIChat 调用当前模型。temperature=0；遇到不支持 temperature 的模型，
 // 去掉参数重试一次。网络错误、5xx、429 各重试一次。
 func (m *DeckAIManager) DeckAIChat(ctx context.Context, cfg *DeckAIResolvedConfig, system, user string, maxTokens int) (*deckAIChatResult, error) {
@@ -281,10 +293,11 @@ func (m *DeckAIManager) DeckAIChat(ctx context.Context, cfg *DeckAIResolvedConfi
 		maxTokens = deckAIChatDefaultMax
 	}
 	includeTemperature := true
+	useCompletionTokens := false
 	retried := false
 	tokenRetries := 0
 	for {
-		result, err := m.deckAIChatOnce(ctx, cfg, system, user, maxTokens, includeTemperature)
+		result, err := m.deckAIChatOnce(ctx, cfg, system, user, maxTokens, includeTemperature, useCompletionTokens)
 		if err == nil {
 			return result, nil
 		}
@@ -296,6 +309,13 @@ func (m *DeckAIManager) DeckAIChat(ctx context.Context, cfg *DeckAIResolvedConfi
 			if httpErr.Status == http.StatusBadRequest && includeTemperature &&
 				strings.Contains(strings.ToLower(httpErr.Body), "temperature") {
 				includeTemperature = false
+				continue
+			}
+			// 部分 reasoning 模型只接受 max_completion_tokens。
+			if httpErr.Status == http.StatusBadRequest && !useCompletionTokens &&
+				cfg.APIFormat != DeckAIProviderFormatAnthropic &&
+				deckAIUseCompletionTokensError(httpErr.Body) {
+				useCompletionTokens = true
 				continue
 			}
 			// 模型输出上限低于配置时，降一档重试，避免直接 400。
@@ -349,6 +369,7 @@ func (m *DeckAIManager) deckAIChatOnce(
 	system, user string,
 	maxTokens int,
 	includeTemperature bool,
+	useCompletionTokens bool,
 ) (*deckAIChatResult, error) {
 	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 	if cfg.APIFormat == DeckAIProviderFormatAnthropic {
@@ -364,13 +385,17 @@ func (m *DeckAIManager) deckAIChatOnce(
 			"max_tokens": maxTokens,
 		}
 	} else {
+		tokenField := "max_tokens"
+		if useCompletionTokens {
+			tokenField = "max_completion_tokens"
+		}
 		payload = map[string]any{
 			"model": cfg.Model,
 			"messages": []map[string]string{
 				{"role": "system", "content": system},
 				{"role": "user", "content": user},
 			},
-			"max_tokens": maxTokens,
+			tokenField: maxTokens,
 		}
 	}
 	if includeTemperature {
