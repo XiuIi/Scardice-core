@@ -214,16 +214,6 @@ func deckAIPresetDelete(c echo.Context) error {
 	return deckAIRespondConfig(c, view)
 }
 
-func deckAIPrompt(c echo.Context) error {
-	if !doAuth(c) {
-		return c.JSON(http.StatusForbidden, nil)
-	}
-	return c.JSON(http.StatusOK, map[string]any{
-		"version": dice.DeckAIPromptVersion,
-		"text":    dice.DeckAIPromptText(),
-	})
-}
-
 func deckAIImport(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)

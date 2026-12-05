@@ -13,11 +13,11 @@ import (
 )
 
 const (
-	deckAISandboxHardTimeout  = 12 * time.Second
-	deckAISandboxMaxOutput    = 20 << 20
+	deckAISandboxHardTimeout  = 62 * time.Second
+	deckAISandboxMaxOutput    = 32 << 20
 	deckAISandboxMaxStderr    = 64 << 10
 	deckAISandboxMaxCodeBytes = 64 << 10
-	deckAISandboxMaxSource    = 2 << 20
+	deckAISandboxMaxSource    = 8 << 20
 )
 
 type DeckAISandboxLimits struct {

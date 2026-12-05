@@ -371,3 +371,31 @@ func TestDeckAIConfigProviderAndPresetLimits(t *testing.T) {
 		t.Fatal("provider limit not enforced")
 	}
 }
+
+func TestDeckAILimitsDefaultsAndClamp(t *testing.T) {
+	defaults := sanitizeDeckAILimits(DeckAILimits{})
+	if defaults.MaxSourceKB != 8192 || defaults.ParserTimeoutSec != 60 ||
+		defaults.JobTimeoutSec != 1800 || defaults.ParserMaxTokens != 16384 ||
+		defaults.DirectMaxTokens != 32768 {
+		t.Fatalf("defaults = %+v", defaults)
+	}
+
+	tight := sanitizeDeckAILimits(DeckAILimits{
+		MaxSourceKB:      999999,
+		ParserTimeoutSec: 1,
+		ParserMaxTokens:  1,
+		DirectMaxTokens:  9999999,
+	})
+	if tight.MaxSourceKB != 32768 {
+		t.Fatalf("MaxSourceKB = %d, want 32768", tight.MaxSourceKB)
+	}
+	if tight.ParserTimeoutSec != 5 {
+		t.Fatalf("ParserTimeoutSec = %d, want 5", tight.ParserTimeoutSec)
+	}
+	if tight.ParserMaxTokens != 1024 {
+		t.Fatalf("ParserMaxTokens = %d, want 1024", tight.ParserMaxTokens)
+	}
+	if tight.DirectMaxTokens != 131072 {
+		t.Fatalf("DirectMaxTokens = %d, want 131072", tight.DirectMaxTokens)
+	}
+}

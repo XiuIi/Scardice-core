@@ -423,7 +423,7 @@ func (m *DeckAIManager) runJob(job *DeckAIJob) {
 		m.failJob(job, "模型配置已失效，请重试")
 		return
 	}
-	m.appendJobLog(job.ID, "开始转换，模型 %s / %s", resolved.ProviderName, resolved.Model)
+	m.appendJobLog(job.ID, "开始转换，模型 %s / %s，提示词 %s", resolved.ProviderName, resolved.Model, DeckAIPromptVersion)
 
 	source, err := os.ReadFile(filepath.Join(job.Dir, "source.txt"))
 	if err != nil {
@@ -458,10 +458,12 @@ func (m *DeckAIManager) runJob(job *DeckAIJob) {
 			"encoding": meta.Encoding,
 			"lines":    sourceLines,
 		},
-		Precheck:       meta.Precheck,
-		InfoYaml:       infoYaml,
-		SandboxLimits:  sandboxLimits,
-		MaxResultBytes: int(limits.MaxOutputMB << 20),
+		Precheck:        meta.Precheck,
+		InfoYaml:        infoYaml,
+		SandboxLimits:   sandboxLimits,
+		MaxResultBytes:  int(limits.MaxOutputMB << 20),
+		ParserMaxTokens: limits.ParserMaxTokens,
+		DirectMaxTokens: limits.DirectMaxTokens,
 		OnAttempt: func(attempt int, elapsed time.Duration, finishReason string, tokensIn, tokensOut int, attemptErr error) {
 			message := fmt.Sprintf("第 %d 次尝试：耗时 %s，finish_reason=%s，tokens %d/%d",
 				attempt, elapsed.Round(time.Millisecond), finishReason, tokensIn, tokensOut)
@@ -545,6 +547,10 @@ func (m *DeckAIManager) runJob(job *DeckAIJob) {
 
 	m.appendJobLog(job.ID, "转换完成：%d 组 %d 条，尝试 %d 次，tokens %d/%d",
 		result.Groups, result.Items, result.Attempts, result.TokensIn, result.TokensOut)
+	if stats := result.CleanStats; stats.Changed > 0 || stats.Removed > 0 || stats.GroupsRemoved > 0 {
+		m.appendJobLog(job.ID, "已清洗 Markdown 符号：修改 %d 条，删除空条目 %d 条，删除空组 %d 个",
+			stats.Changed, stats.Removed, stats.GroupsRemoved)
+	}
 }
 
 func (m *DeckAIManager) failJob(job *DeckAIJob, message string) {

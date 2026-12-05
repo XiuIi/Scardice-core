@@ -3,6 +3,7 @@ package dice
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -88,8 +89,9 @@ func TestDeckAIConvertRejectsOversizeDecodedSource(t *testing.T) {
 	m.jobs[id] = &DeckAIJob{ID: id, Dir: dir, Meta: meta}
 	m.jobsMu.Unlock()
 
-	if _, err := m.Convert(id); err == nil || !strings.Contains(err.Error(), "2048KB") {
-		t.Fatalf("err = %v, want decoded source limit", err)
+	wantLimit := fmt.Sprintf("%dKB", m.Snapshot().Limits.MaxSourceKB)
+	if _, err := m.Convert(id); err == nil || !strings.Contains(err.Error(), wantLimit) {
+		t.Fatalf("err = %v, want decoded source limit %s", err, wantLimit)
 	}
 }
 

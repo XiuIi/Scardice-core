@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	deckAISandboxChildMaxInput = 8 << 20
+	deckAISandboxChildMaxInput = 24 << 20
 	deckAISandboxMaxLogLines   = 200
 	deckAISandboxMaxLogBytes   = 256 << 10
 )
@@ -84,8 +84,8 @@ func runDeckAISandboxChild(input deckAISandboxChildInput) (out *DeckAISandboxOut
 	_ = rt.Set("console", console)
 
 	timeoutMS := input.Limits.TimeoutMS
-	if timeoutMS <= 0 || timeoutMS > 10000 {
-		timeoutMS = 10000
+	if timeoutMS <= 0 || timeoutMS > 60000 {
+		timeoutMS = 60000
 	}
 	timer := time.AfterFunc(time.Duration(timeoutMS)*time.Millisecond, func() {
 		rt.Interrupt("parser timeout")

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,6 +180,41 @@ func TestDeckAIChatLengthTruncationRejected(t *testing.T) {
 	_, err := m.DeckAIChat(context.Background(), testDeckAIChatConfig(srv.URL+"/v1", "openai"), "sys", "user", 100)
 	if err == nil || !strings.Contains(err.Error(), "截断") {
 		t.Fatalf("length finish should fail, got %v", err)
+	}
+}
+
+func TestDeckAIChatTokenLimitFallback(t *testing.T) {
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var sent []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if value, ok := body["max_tokens"].(float64); ok {
+			sent = append(sent, int(value))
+		}
+		mu.Unlock()
+		if calls.Add(1) == 1 {
+			http.Error(w, "max_tokens is too large for this model", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+
+	m := NewDeckAIManager(t.TempDir())
+	result, err := m.DeckAIChat(context.Background(), testDeckAIChatConfig(srv.URL+"/v1", "openai"), "sys", "user", 16384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Content != "ok" {
+		t.Fatalf("content = %q", result.Content)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 2 || sent[0] != 16384 || sent[1] != 8192 {
+		t.Fatalf("max_tokens sequence = %v, want [16384 8192]", sent)
 	}
 }
 

@@ -28,7 +28,7 @@ const (
 	deckAIMaxPresets   = 50
 )
 
-// DeckAILimits 是服务端限额，第一期不通过 UI 修改。
+// DeckAILimits 是服务端限额，只在 data/deck_ai/config.yaml 中调整。
 type DeckAILimits struct {
 	MaxUploadMB      int64 `yaml:"maxUploadMB" json:"maxUploadMB"`
 	MaxExtractedMB   int64 `yaml:"maxExtractedMB" json:"maxExtractedMB"`
@@ -38,18 +38,22 @@ type DeckAILimits struct {
 	JobTimeoutSec    int   `yaml:"jobTimeoutSec" json:"jobTimeoutSec"`
 	MaxParserCodeKB  int64 `yaml:"maxParserCodeKB" json:"maxParserCodeKB"`
 	MaxOutputMB      int64 `yaml:"maxOutputMB" json:"maxOutputMB"`
+	ParserMaxTokens  int   `yaml:"parserMaxTokens" json:"parserMaxTokens"`
+	DirectMaxTokens  int   `yaml:"directMaxTokens" json:"directMaxTokens"`
 }
 
 func DefaultDeckAILimits() DeckAILimits {
 	return DeckAILimits{
-		MaxUploadMB:      32,
-		MaxExtractedMB:   32,
-		MaxSourceKB:      2048,
+		MaxUploadMB:      64,
+		MaxExtractedMB:   64,
+		MaxSourceKB:      8192,
 		MaxSampleKB:      32,
-		ParserTimeoutSec: 10,
-		JobTimeoutSec:    900,
+		ParserTimeoutSec: 60,
+		JobTimeoutSec:    1800,
 		MaxParserCodeKB:  64,
-		MaxOutputMB:      20,
+		MaxOutputMB:      32,
+		ParserMaxTokens:  16384,
+		DirectMaxTokens:  32768,
 	}
 }
 
@@ -286,31 +290,43 @@ func sanitizeDeckAIConfig(cfg *DeckAIConfig) *DeckAIConfig {
 
 func sanitizeDeckAILimits(limits DeckAILimits) DeckAILimits {
 	def := DefaultDeckAILimits()
-	if limits.MaxUploadMB <= 0 {
-		limits.MaxUploadMB = def.MaxUploadMB
-	}
-	if limits.MaxExtractedMB <= 0 {
-		limits.MaxExtractedMB = def.MaxExtractedMB
-	}
-	if limits.MaxSourceKB <= 0 {
-		limits.MaxSourceKB = def.MaxSourceKB
-	}
-	if limits.MaxSampleKB <= 0 {
-		limits.MaxSampleKB = def.MaxSampleKB
-	}
-	if limits.ParserTimeoutSec <= 0 {
-		limits.ParserTimeoutSec = def.ParserTimeoutSec
-	}
-	if limits.JobTimeoutSec <= 0 {
-		limits.JobTimeoutSec = def.JobTimeoutSec
-	}
-	if limits.MaxParserCodeKB <= 0 {
-		limits.MaxParserCodeKB = def.MaxParserCodeKB
-	}
-	if limits.MaxOutputMB <= 0 {
-		limits.MaxOutputMB = def.MaxOutputMB
-	}
+	limits.MaxUploadMB = deckAIClampInt64(limits.MaxUploadMB, def.MaxUploadMB, 1, 256)
+	limits.MaxExtractedMB = deckAIClampInt64(limits.MaxExtractedMB, def.MaxExtractedMB, 1, 512)
+	limits.MaxSourceKB = deckAIClampInt64(limits.MaxSourceKB, def.MaxSourceKB, 64, 32768)
+	limits.MaxSampleKB = deckAIClampInt64(limits.MaxSampleKB, def.MaxSampleKB, 4, 256)
+	limits.ParserTimeoutSec = deckAIClampInt(limits.ParserTimeoutSec, def.ParserTimeoutSec, 5, 300)
+	limits.JobTimeoutSec = deckAIClampInt(limits.JobTimeoutSec, def.JobTimeoutSec, 60, 7200)
+	limits.MaxParserCodeKB = deckAIClampInt64(limits.MaxParserCodeKB, def.MaxParserCodeKB, 4, 256)
+	limits.MaxOutputMB = deckAIClampInt64(limits.MaxOutputMB, def.MaxOutputMB, 1, 128)
+	limits.ParserMaxTokens = deckAIClampInt(limits.ParserMaxTokens, def.ParserMaxTokens, 1024, 131072)
+	limits.DirectMaxTokens = deckAIClampInt(limits.DirectMaxTokens, def.DirectMaxTokens, 1024, 131072)
 	return limits
+}
+
+func deckAIClampInt64(value, def, min, max int64) int64 {
+	if value <= 0 {
+		value = def
+	}
+	if value < min {
+		value = min
+	}
+	if value > max {
+		value = max
+	}
+	return value
+}
+
+func deckAIClampInt(value, def, min, max int) int {
+	if value <= 0 {
+		value = def
+	}
+	if value < min {
+		value = min
+	}
+	if value > max {
+		value = max
+	}
+	return value
 }
 
 func deckAIPresetExists(presets []*DeckAIPreset, id string) bool {

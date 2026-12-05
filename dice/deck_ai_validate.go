@@ -31,11 +31,12 @@ var deckAIReservedGroupNames = map[string]bool{
 }
 
 type DeckAIValidatedDeck struct {
-	JSON     []byte
-	Format   string
-	Groups   int
-	Items    int
-	Warnings []string
+	JSON       []byte
+	Format     string
+	Groups     int
+	Items      int
+	Warnings   []string
+	CleanStats DeckAICleanStats
 }
 
 // ValidateDeckAIDeck 严格校验沙箱返回值，再走一遍 Dice! 解析器。
@@ -45,6 +46,7 @@ func ValidateDeckAIDeck(deck map[string]any, maxBytes ...int) (*DeckAIValidatedD
 	if deck == nil {
 		return nil, errors.New("解析器没有返回牌堆对象")
 	}
+	deck, cleanStats := cleanDeckAIOutput(deck)
 	maxResultBytes := 20 << 20
 	if len(maxBytes) > 0 && maxBytes[0] > 0 {
 		maxResultBytes = maxBytes[0]
@@ -131,11 +133,12 @@ func ValidateDeckAIDeck(deck map[string]any, maxBytes ...int) (*DeckAIValidatedD
 	}
 	warnings := deckAIPrecheckWarnings(info, "Dice!")
 	return &DeckAIValidatedDeck{
-		JSON:     encoded,
-		Format:   "Dice!",
-		Groups:   groups,
-		Items:    items,
-		Warnings: warnings,
+		JSON:       encoded,
+		Format:     "Dice!",
+		Groups:     groups,
+		Items:      items,
+		Warnings:   warnings,
+		CleanStats: cleanStats,
 	}, nil
 }
 

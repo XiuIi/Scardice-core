@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const deckAIBundleMaxBytes = 32 << 20
+const (
+	deckAIBundleMaxBytes       = 64 << 20
+	deckAIExportResultMaxBytes = 32 << 20
+)
 
 // DeckAIResultFileName 生成单文件下载名：<base>-ai-<时间>-<shortid><ext>。
 func DeckAIResultFileName(meta *DeckAIJobMeta) string {
@@ -51,8 +54,8 @@ func BuildDeckAIBundle(job *DeckAIJob) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", errors.New("读取结果文件失败")
 	}
-	if len(result) > 20<<20 {
-		return nil, "", errors.New("结果超过 20MB")
+	if len(result) > deckAIExportResultMaxBytes {
+		return nil, "", fmt.Errorf("结果超过 %dMB", deckAIExportResultMaxBytes>>20)
 	}
 
 	candidate := deckAICandidateAt(meta, meta.CandidateIndex)
@@ -142,8 +145,8 @@ func BuildDeckAIBundle(job *DeckAIJob) ([]byte, string, error) {
 	if err := writer.Close(); err != nil {
 		return nil, "", errors.New("生成压缩包失败")
 	}
-	if buffer.Len() > 20<<20 {
-		return nil, "", errors.New("压缩包超过 20MB")
+	if buffer.Len() > deckAIExportResultMaxBytes {
+		return nil, "", fmt.Errorf("压缩包超过 %dMB", deckAIExportResultMaxBytes>>20)
 	}
 
 	data := buffer.Bytes()
@@ -191,7 +194,7 @@ func validateDeckAIBundle(data []byte, resultRel string) error {
 			if err != nil {
 				return errors.New("读取打包结果失败")
 			}
-			resultData, err = io.ReadAll(io.LimitReader(rc, 20<<20))
+			resultData, err = io.ReadAll(io.LimitReader(rc, deckAIExportResultMaxBytes))
 			_ = rc.Close()
 			if err != nil {
 				return errors.New("读取打包结果失败")

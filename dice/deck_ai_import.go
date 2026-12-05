@@ -23,12 +23,12 @@ import (
 )
 
 const (
-	deckAIUploadMaxBytes    = 32 << 20
-	deckAIExtractedMaxBytes = 32 << 20
-	deckAIEntryMaxBytes     = 8 << 20
-	deckAIEntryMaxCount     = 200
+	deckAIUploadMaxBytes    = 64 << 20
+	deckAIExtractedMaxBytes = 64 << 20
+	deckAIEntryMaxBytes     = 32 << 20
+	deckAIEntryMaxCount     = 500
 	deckAIArchiveMaxDepth   = 8
-	deckAICandidateMaxBytes = 2 << 20
+	deckAICandidateMaxBytes = 8 << 20
 	deckAIInfoYamlMaxBytes  = 4 << 10
 )
 

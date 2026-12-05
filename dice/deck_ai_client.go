@@ -251,6 +251,26 @@ type deckAIChatResult struct {
 	FinishReason string
 }
 
+type deckAITruncatedError struct {
+	FinishReason string
+	MaxTokens    int
+	TokensIn     int
+	TokensOut    int
+}
+
+func (e *deckAITruncatedError) Error() string {
+	if e == nil {
+		return "模型输出被截断"
+	}
+	return fmt.Sprintf("模型输出被截断（finish_reason=%s，max_tokens=%d，tokens %d/%d）",
+		e.FinishReason, e.MaxTokens, e.TokensIn, e.TokensOut)
+}
+
+func deckAITokenLimitError(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "max_tokens") || strings.Contains(lower, "max_completion_tokens")
+}
+
 // DeckAIChat 调用当前模型。temperature=0；遇到不支持 temperature 的模型，
 // 去掉参数重试一次。网络错误、5xx、429 各重试一次。
 func (m *DeckAIManager) DeckAIChat(ctx context.Context, cfg *DeckAIResolvedConfig, system, user string, maxTokens int) (*deckAIChatResult, error) {
@@ -262,6 +282,7 @@ func (m *DeckAIManager) DeckAIChat(ctx context.Context, cfg *DeckAIResolvedConfi
 	}
 	includeTemperature := true
 	retried := false
+	tokenRetries := 0
 	for {
 		result, err := m.deckAIChatOnce(ctx, cfg, system, user, maxTokens, includeTemperature)
 		if err == nil {
@@ -275,6 +296,13 @@ func (m *DeckAIManager) DeckAIChat(ctx context.Context, cfg *DeckAIResolvedConfi
 			if httpErr.Status == http.StatusBadRequest && includeTemperature &&
 				strings.Contains(strings.ToLower(httpErr.Body), "temperature") {
 				includeTemperature = false
+				continue
+			}
+			// 模型输出上限低于配置时，降一档重试，避免直接 400。
+			if httpErr.Status == http.StatusBadRequest && tokenRetries < 3 &&
+				maxTokens > 4096 && deckAITokenLimitError(httpErr.Body) {
+				maxTokens /= 2
+				tokenRetries++
 				continue
 			}
 			if httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden ||
@@ -394,10 +422,19 @@ func (m *DeckAIManager) deckAIChatOnce(
 		}
 	}
 
+	var result *deckAIChatResult
 	if cfg.APIFormat == DeckAIProviderFormatAnthropic {
-		return parseDeckAIAnthropicResponse(raw)
+		result, err = parseDeckAIAnthropicResponse(raw)
+	} else {
+		result, err = parseDeckAIOpenAIResponse(raw)
 	}
-	return parseDeckAIOpenAIResponse(raw)
+	if err != nil {
+		var truncated *deckAITruncatedError
+		if errors.As(err, &truncated) {
+			truncated.MaxTokens = maxTokens
+		}
+	}
+	return result, err
 }
 
 func parseDeckAIOpenAIResponse(raw []byte) (*deckAIChatResult, error) {
@@ -421,7 +458,11 @@ func parseDeckAIOpenAIResponse(raw []byte) (*deckAIChatResult, error) {
 	}
 	choice := payload.Choices[0]
 	if choice.FinishReason == "length" {
-		return nil, errors.New("模型输出被截断，请换用输出上限更高的模型或缩短源文本")
+		return nil, &deckAITruncatedError{
+			FinishReason: choice.FinishReason,
+			TokensIn:     payload.Usage.PromptTokens,
+			TokensOut:    payload.Usage.CompletionTokens,
+		}
 	}
 	if strings.TrimSpace(choice.Message.Content) == "" {
 		return nil, errors.New("模型没有返回内容")
@@ -450,7 +491,11 @@ func parseDeckAIAnthropicResponse(raw []byte) (*deckAIChatResult, error) {
 		return nil, errors.New("模型响应不是合法 JSON")
 	}
 	if payload.StopReason == "max_tokens" {
-		return nil, errors.New("模型输出被截断，请换用输出上限更高的模型或缩短源文本")
+		return nil, &deckAITruncatedError{
+			FinishReason: payload.StopReason,
+			TokensIn:     payload.Usage.InputTokens,
+			TokensOut:    payload.Usage.OutputTokens,
+		}
 	}
 	var builder strings.Builder
 	for _, part := range payload.Content {

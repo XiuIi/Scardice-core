@@ -826,7 +826,6 @@ func Bind(e *echo.Echo, _myDice *dice.DiceManager) {
 	e.POST(prefix+"/deck/ai/presets/:mid/activate", deckAIPresetActivate, writableDeckAI)
 	e.DELETE(prefix+"/deck/ai/presets/:mid", deckAIPresetDelete, writableDeckAI)
 	e.POST(prefix+"/deck/ai/import", deckAIImport, writableDeckAI)
-	e.GET(prefix+"/deck/ai/prompt", deckAIPrompt)
 	e.GET(prefix+"/deck/ai/jobs", deckAIJobs)
 	e.GET(prefix+"/deck/ai/jobs/:id", deckAIJobGet)
 	e.DELETE(prefix+"/deck/ai/jobs/:id", deckAIJobDelete, writableDeckAI)
