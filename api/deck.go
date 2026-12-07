@@ -8,6 +8,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"Scardice-core/bootsound"
 	"Scardice-core/dice"
 	"Scardice-core/utils"
 )
@@ -30,7 +31,10 @@ func deckReload(c echo.Context) error {
 		})
 	}
 
-	dice.DeckReload(myDice)
+	result := dice.DeckReload(myDice)
+	if result.OK() && myDice.Config.StartupSoundEnable {
+		bootsound.PlayEventRepeat(bootsound.EventDeckLoaded)
+	}
 	return c.JSON(http.StatusOK, true)
 }
 

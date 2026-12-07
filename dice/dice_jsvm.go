@@ -1624,7 +1624,7 @@ func collectJsScriptPaths(root string, skipBuiltin bool) []string {
 	return files
 }
 
-func (d *Dice) JsLoadScripts() {
+func (d *Dice) JsLoadScripts() int {
 	d.JsScriptList = []*JsScriptInfo{}
 	d.UpdateJsReloadProgress("scan_prepare", "正在准备扫描 JS 脚本", 0, 0, 12, "")
 
@@ -1664,6 +1664,7 @@ func (d *Dice) JsLoadScripts() {
 	scannedFiles := 0
 	cacheHits := 0
 	failedFiles := 0
+	packageFailures := 0
 	d.Logger.Infof("JS 脚本开始扫描，共计 %d 个", totalFiles)
 	d.UpdateJsReloadProgress("scanning", fmt.Sprintf("正在扫描 JS 脚本，共计 %d 个", totalFiles), 0, totalFiles, 15, "")
 	recordScanned := func() {
@@ -1828,16 +1829,19 @@ func (d *Dice) JsLoadScripts() {
 			}
 			info, err := os.Stat(scriptFile.Path)
 			if err != nil {
+				packageFailures++
 				continue
 			}
 			d.Logger.Infof("正在加载扩展包脚本: %s", scriptFile.Path)
 			data, err := os.ReadFile(scriptFile.Path)
 			if err != nil {
+				packageFailures++
 				d.Logger.Error("读取扩展包脚本失败: ", err.Error())
 				continue
 			}
 			jsInfo, err := d.JsParseMeta("./"+scriptFile.Path, info.ModTime(), data, false)
 			if err != nil {
+				packageFailures++
 				d.Logger.Error("解析扩展包脚本失败: ", err.Error())
 				continue
 			}
@@ -1908,11 +1912,30 @@ func (d *Dice) JsLoadScripts() {
 
 		d.JsLoadScriptRaw(jsInfo)
 	}
+	runtimeFailures := 0
+	for _, jsInfo := range sortedJsInfos {
+		if jsInfo.ErrText != "" {
+			runtimeFailures++
+		}
+	}
 	d.UpdateJsReloadProgress("load_done", fmt.Sprintf("JS 插件加载完成，共 %d 个", len(sortedJsInfos)), len(sortedJsInfos), len(sortedJsInfos), 90, "")
+	return failedFiles + packageFailures + len(unloadKeySet) + runtimeFailures
 }
 
-func (d *Dice) JsReload() {
+// JsReloadResult 描述一次 JS 重载的失败情况。
+// Failures 统计扫描、依赖、解析或运行期失败的脚本数量。
+type JsReloadResult struct {
+	Failures int
+}
+
+// OK 表示本次重载没有发现脚本失败。
+func (r JsReloadResult) OK() bool {
+	return r.Failures == 0
+}
+
+func (d *Dice) JsReload() JsReloadResult {
 	startTime := time.Now()
+	result := JsReloadResult{}
 	d.Logger.Infof("JsReload: 开始重载")
 	d.BeginJsReloadProgress("开始重载 JS 环境")
 	defer func() {
@@ -1938,7 +1961,7 @@ func (d *Dice) JsReload() {
 	d.JsInit()
 	d.UpdateJsReloadProgress("config", "正在加载 JS 插件配置", 0, 0, 10, "")
 	_ = d.ConfigManager.Load()
-	d.JsLoadScripts()
+	result.Failures = d.JsLoadScripts()
 
 	// ApplyExtDefaultSettings 会遍历扩展的 GetCmdMap() 来重建 disabledCommand。
 	// JS 扩展在重载期间通过 wrapper 暴露，而 wrapper 的 GetCmdMap() 在 JsReloading=true 时会主动返回空映射，
@@ -1958,6 +1981,7 @@ func (d *Dice) JsReload() {
 
 	d.Logger.Infof("JsReload: 重载完成，耗时 %dms", time.Since(startTime).Milliseconds())
 	d.FinishJsReloadProgress(fmt.Sprintf("JS 重载完成，耗时 %dms", time.Since(startTime).Milliseconds()))
+	return result
 }
 
 // JsExtSettingVacuum 清理已被删除的脚本对应的插件配置

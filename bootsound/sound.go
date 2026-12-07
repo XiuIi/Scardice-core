@@ -168,25 +168,41 @@ func PlayEvent(ev Event) {
 	if ev == EventStartup || ev == EventSelfTestStart {
 		at = processStartedAt
 	}
-	enqueueEvent(ev, at)
+	enqueueEvent(ev, at, false)
 }
 
-func enqueueEvent(ev Event, at time.Time) {
+// PlayEventRepeat 把事件加入串行播放队列，并允许同一事件重复播放。
+// 用于手动重载成功等运行期事件；仍与其他事件共用队列，不会重叠出声。
+func PlayEventRepeat(ev Event) {
+	enqueueEvent(ev, time.Now(), true)
+}
+
+func enqueueEvent(ev Event, at time.Time, allowRepeat bool) {
 	if _, ok := eventWAVs[ev]; !ok {
 		return
 	}
 	queueMu.Lock()
-	if queuedEvents[ev] {
+	if !claimEventLocked(ev, allowRepeat) {
 		queueMu.Unlock()
 		return
 	}
-	queuedEvents[ev] = true
 	pendingItems = append(pendingItems, queueItem{ev: ev, at: at})
 	if !draining {
 		draining = true
 		go drainQueue()
 	}
 	queueMu.Unlock()
+}
+
+// claimEventLocked 在持有 queueMu 时记录事件已入队。
+// allowRepeat 为 false 时保持“每进程一次”的旧语义；为 true 时放行，
+// 但同样标记为已入队，避免启动阶段的同一事件稍后再播一遍。
+func claimEventLocked(ev Event, allowRepeat bool) bool {
+	if !allowRepeat && queuedEvents[ev] {
+		return false
+	}
+	queuedEvents[ev] = true
+	return true
 }
 
 // PlayStartupSound 保留旧调用入口，等价于 PlayEvent(EventStartup)。

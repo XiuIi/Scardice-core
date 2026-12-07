@@ -3,7 +3,33 @@ package bootsound
 import (
 	"math"
 	"testing"
+	"time"
 )
+
+func TestClaimEventLockedRepeatable(t *testing.T) {
+	queueMu.Lock()
+	pendingItems = nil
+	queuedEvents = map[Event]bool{}
+	lastEventAt = time.Time{}
+	lastPlaybackStart = time.Time{}
+	queueMu.Unlock()
+
+	queueMu.Lock()
+	defer queueMu.Unlock()
+
+	if !claimEventLocked(EventJSLoaded, false) {
+		t.Fatal("首次事件应允许入队")
+	}
+	if claimEventLocked(EventJSLoaded, false) {
+		t.Fatal("重复事件不应再次入队")
+	}
+	if !claimEventLocked(EventJSLoaded, true) {
+		t.Fatal("手动重载事件应允许重复入队")
+	}
+	if !claimEventLocked(EventJSLoaded, true) {
+		t.Fatal("手动重载事件应允许连续重复入队")
+	}
+}
 
 func TestScaleWAVKeepsLengthAndBoostsPeak(t *testing.T) {
 	base, basePeak, ok := scaleWAV(1.0)

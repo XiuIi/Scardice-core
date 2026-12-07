@@ -580,13 +580,18 @@ func saveDeckParseCache(fn string, st fs.FileInfo, deckInfo *DeckInfo) {
 }
 
 func DeckTryParse(d *Dice, fn string) {
+	_ = deckTryParse(d, fn)
+}
+
+func deckTryParse(d *Dice, fn string) bool {
 	st, statErr := os.Stat(fn)
 	if statErr != nil {
 		d.Logger.Infof("牌堆文件“%s”加载失败", fn)
-		return
+		return false
 	}
 
 	deckInfo := new(DeckInfo)
+	parsed := true
 
 	if cached, ok := loadDeckParseCache(fn, st); ok {
 		*deckInfo = *cached
@@ -594,7 +599,7 @@ func DeckTryParse(d *Dice, fn string) {
 		content, err := os.ReadFile(fn)
 		if err != nil {
 			d.Logger.Infof("牌堆文件“%s”加载失败", fn)
-			return
+			return false
 		}
 		if deckInfo.DeckItems == nil {
 			deckInfo.DeckItems = map[string][]string{}
@@ -606,7 +611,7 @@ func DeckTryParse(d *Dice, fn string) {
 			deckInfo.CloudDeckItemInfos = map[string]*CloudDeckItemInfo{}
 		}
 		removeDeckParseCache(fn)
-		_ = parseDeck(d, fn, content, deckInfo)
+		parsed = parseDeck(d, fn, content, deckInfo)
 		saveDeckParseCache(fn, st, deckInfo)
 	}
 
@@ -631,13 +636,18 @@ func DeckTryParse(d *Dice, fn string) {
 		d.StoreManager.InstalledDecks[deckInfo.StoreID] = true
 	}
 	d.MarkModified()
+	return parsed
 }
 
 func DeckTryParseWithPackage(d *Dice, fn string, packageID string) {
+	_ = deckTryParseWithPackage(d, fn, packageID)
+}
+
+func deckTryParseWithPackage(d *Dice, fn string, packageID string) bool {
 	content, err := os.ReadFile(fn)
 	if err != nil {
 		d.Logger.Infof("牌堆文件 %s 加载失败", fn)
-		return
+		return false
 	}
 	deckInfo := new(DeckInfo)
 	if deckInfo.DeckItems == nil {
@@ -649,7 +659,7 @@ func DeckTryParseWithPackage(d *Dice, fn string, packageID string) {
 	if deckInfo.CloudDeckItemInfos == nil {
 		deckInfo.CloudDeckItemInfos = map[string]*CloudDeckItemInfo{}
 	}
-	_ = parseDeck(d, fn, content, deckInfo)
+	parsed := parseDeck(d, fn, content, deckInfo)
 	deckInfo.Filename = fn
 	deckInfo.PackageID = packageID
 
@@ -659,6 +669,7 @@ func DeckTryParseWithPackage(d *Dice, fn string, packageID string) {
 
 	d.DeckList = append(d.DeckList, deckInfo)
 	d.MarkModified()
+	return parsed
 }
 
 func parseDeck(d *Dice, fn string, content []byte, deckInfo *DeckInfo) bool {
@@ -843,6 +854,12 @@ func cleanupStaleDeckParseCaches(files []string) {
 }
 
 func DecksDetect(d *Dice) bool {
+	reuse, _ := decksDetect(d)
+	return reuse
+}
+
+func decksDetect(d *Dice) (bool, int) {
+	failures := 0
 	// 先进行zip解压
 	_ = filepath.Walk("data/decks", func(path string, info fs.FileInfo, err error) error {
 		if err != nil {
@@ -877,6 +894,7 @@ func DecksDetect(d *Dice) bool {
 
 	fileInfos, err := collectDeckSourceFileInfos("data/decks")
 	if err != nil {
+		failures++
 		d.Logger.Warnf("[牌堆] 扫描牌堆文件失败，改为普通加载: %v", err)
 		fileInfos = nil
 	}
@@ -933,7 +951,9 @@ func DecksDetect(d *Dice) bool {
 			}
 			d.Logger.Infof("牌堆加载进度: %s %.2f%% (%d/%d)", path, progress, idx+1, total)
 		}
-		DeckTryParse(d, path)
+		if !deckTryParse(d, path) {
+			failures++
+		}
 	}
 	if err == nil {
 		if writeErr := writeDeckIndexManifest(curManifest); writeErr != nil {
@@ -950,12 +970,14 @@ func DecksDetect(d *Dice) bool {
 			ext := filepath.Ext(deckFile.Path)
 			if ext == ".json" || ext == ".jsonc" || ext == ".hjson" || ext == ".yml" || ext == ".yaml" || ext == ".toml" {
 				d.Logger.Infof("正在加载扩展包 %s 的牌堆: %s", deckFile.PackageID, deckFile.Path)
-				DeckTryParseWithPackage(d, deckFile.Path, deckFile.PackageID)
+				if !deckTryParseWithPackage(d, deckFile.Path, deckFile.PackageID) {
+					failures++
+				}
 			}
 		}
 	}
 
-	return reuse
+	return reuse, failures
 }
 
 func countDeckItemEntries(decks []*DeckInfo) int {
@@ -1010,10 +1032,10 @@ func (e DeckCommandListItems) Len() int {
 	return len(e)
 }
 
-func deckReloadRun(d *Dice) {
+func deckReloadRun(d *Dice) DeckReloadResult {
 	// CAS 防重入：同步与异步加载并发时只有一个执行。
 	if !d.IsDeckLoading.CompareAndSwap(false, true) {
-		return
+		return DeckReloadResult{Skipped: true}
 	}
 	d.deckMu.Lock()
 	defer d.deckMu.Unlock()
@@ -1023,7 +1045,7 @@ func deckReloadRun(d *Dice) {
 	if d.StoreManager != nil {
 		d.StoreManager.InstalledDecks = map[string]bool{}
 	}
-	reuse := DecksDetect(d)
+	reuse, failures := decksDetect(d)
 	if !reuse {
 		d.Logger.Infof("加载完成，现有牌堆 %d 个", len(d.DeckList))
 	}
@@ -1040,6 +1062,7 @@ func deckReloadRun(d *Dice) {
 	}
 	d.deckCommandItemsList = lst
 	d.MarkModified()
+	return DeckReloadResult{Failures: failures}
 }
 
 // DeckListSnapshot 返回 DeckList 的浅拷贝，调用方在锁外遍历。
@@ -1063,8 +1086,20 @@ func (d *Dice) UnlockDecks() { d.deckMu.Unlock() }
 func (d *Dice) RLockDecks()   { d.deckMu.RLock() }
 func (d *Dice) RUnlockDecks() { d.deckMu.RUnlock() }
 
-func DeckReload(d *Dice) {
-	deckReloadRun(d)
+// DeckReloadResult 描述一次牌堆重载的结果。
+// Skipped 表示已有加载在进行中，本次没有执行；Failures 统计读取或解析失败的牌堆数量。
+type DeckReloadResult struct {
+	Skipped  bool
+	Failures int
+}
+
+// OK 表示本次重载确实执行且没有发现牌堆失败。
+func (r DeckReloadResult) OK() bool {
+	return !r.Skipped && r.Failures == 0
+}
+
+func DeckReload(d *Dice) DeckReloadResult {
+	return deckReloadRun(d)
 }
 
 func DeckReloadAsync(d *Dice) {

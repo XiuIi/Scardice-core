@@ -10,6 +10,7 @@ import (
 	"github.com/dop251/goja"
 	"github.com/labstack/echo/v4"
 
+	"Scardice-core/bootsound"
 	"Scardice-core/dice"
 	"Scardice-core/utils"
 )
@@ -147,7 +148,10 @@ func jsReload(c echo.Context) error {
 		return c.NoContent(400)
 	}
 	defer myDice.JsReloadLock.Unlock()
-	myDice.JsReload()
+	result := myDice.JsReload()
+	if result.OK() && myDice.Config.JsEnable && myDice.Config.StartupSoundEnable {
+		bootsound.PlayEventRepeat(bootsound.EventJSLoaded)
+	}
 	return c.NoContent(200)
 }
 
