@@ -62,3 +62,39 @@ func TestJsLoadScriptsIgnoresDisabledScriptDependencyFailure(t *testing.T) {
 		t.Fatalf("JsLoadScripts() = %d, want 0（禁用脚本的依赖问题不应计入重载失败）", failures)
 	}
 }
+
+func TestJsLoadScriptsCountsUnversionedMissingDependency(t *testing.T) {
+	root := switchToTempWorkdir(t)
+	dataDir := filepath.Join(root, "dicedata")
+	writeTestJsScript(t, dataDir, "dep.js", "// ==UserScript==\n// @name NeedDep\n// @version 1.0.0\n// @author tester\n// @depends missing:plugin\n// ==/UserScript==\n")
+
+	d := &Dice{
+		Logger:     zap.NewNop().Sugar(),
+		BaseConfig: BaseConfig{DataDir: dataDir},
+	}
+	// 第二次走元数据缓存，覆盖 buildJsScriptInfoFromCache 的约束解析。
+	for i := 1; i <= 2; i++ {
+		if failures := d.JsLoadScripts(); failures != 1 {
+			t.Fatalf("第 %d 次 JsLoadScripts() = %d, want 1（无版本约束的缺失依赖应正常计数而不 panic）", i, failures)
+		}
+	}
+}
+
+func TestJsLoadScriptsHandlesUnversionedSatisfiedDependency(t *testing.T) {
+	root := switchToTempWorkdir(t)
+	dataDir := filepath.Join(root, "dicedata")
+	writeTestJsScript(t, dataDir, "lib.js", "// ==UserScript==\n// @name Lib\n// @version 1.0.0\n// @author tester\n// ==/UserScript==\n")
+	writeTestJsScript(t, dataDir, "user.js", "// ==UserScript==\n// @name User\n// @version 1.0.0\n// @author tester\n// @depends tester:Lib\n// ==/UserScript==\n")
+
+	d := &Dice{
+		Logger:     zap.NewNop().Sugar(),
+		BaseConfig: BaseConfig{DataDir: dataDir},
+	}
+	d.Config.DisabledJsScripts = map[string]bool{"Lib": true, "User": true}
+	// 依赖存在时 Constraint.Check 也会被调用；两次覆盖缓存命中路径。
+	for i := 1; i <= 2; i++ {
+		if failures := d.JsLoadScripts(); failures != 0 {
+			t.Fatalf("第 %d 次 JsLoadScripts() = %d, want 0（无版本约束的已满足依赖不应失败）", i, failures)
+		}
+	}
+}

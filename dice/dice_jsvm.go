@@ -2259,7 +2259,9 @@ func (d *Dice) JsParseMeta(s string, installTime time.Time, rawData []byte, buil
 					dependsInfo.Constraint = constraint
 				} else {
 					dependsInfo.Name = name
-					dependsInfo.Constraint, _ = semver.NewConstraint("")
+					// 不带版本约束等价于任意版本。不能用 NewConstraint("")：
+					// 它返回 nil，后续 Constraint.String()/Check 会空指针崩溃。
+					dependsInfo.Constraint, _ = semver.NewConstraint("*")
 				}
 				jsInfo.Depends = append(jsInfo.Depends, dependsInfo)
 			case "sealVersion":
