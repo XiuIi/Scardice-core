@@ -33,10 +33,11 @@ func (o *logInfoTestOperator) GetLogDB(_ constant.DBMode) *gorm.DB    { return o
 func (o *logInfoTestOperator) GetCensorDB(_ constant.DBMode) *gorm.DB { return o.db }
 func (o *logInfoTestOperator) Close()                                 {}
 
-func TestLogGetInfoUsesSQLiteSequenceForRows(t *testing.T) {
+func TestLogGetInfoSeparatesTotalEverFromCurrentCounts(t *testing.T) {
 	db := newLogInfoTestDB(t)
 	seedLogInfoTestDB(t, db)
 
+	// seed 建了 3 本日志/4 条消息，再各删 1 条：累计数保持 3/4，现有数应为 2/3。
 	if err := db.Exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", 99, "logs").Error; err != nil {
 		t.Fatalf("update logs sqlite sequence: %v", err)
 	}
@@ -49,7 +50,7 @@ func TestLogGetInfoUsesSQLiteSequenceForRows(t *testing.T) {
 		t.Fatalf("LogGetInfo() error = %v", err)
 	}
 
-	want := []int{3, 4, 99, 123}
+	want := []int{99, 123, 2, 3}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LogGetInfo() = %v, want %v", got, want)
 	}
@@ -68,57 +69,59 @@ func TestLogGetInfoFallsBackToMaxIDWhenSQLiteSequenceMissing(t *testing.T) {
 		t.Fatalf("LogGetInfo() error = %v", err)
 	}
 
-	want := []int{3, 4, 3, 4}
+	want := []int{3, 4, 2, 3}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LogGetInfo() = %v, want %v", got, want)
 	}
 }
 
-func TestLogGetInfoUsesMySQLTableRows(t *testing.T) {
+func TestLogGetInfoUsesExactCountsForMySQL(t *testing.T) {
 	op, mock := newLogInfoMySQLTestOperator(t)
 	maxLogIDQuery := regexp.QuoteMeta("SELECT MAX(id) FROM `logs`")
 	maxItemIDQuery := regexp.QuoteMeta("SELECT MAX(id) FROM `log_items`")
-	tableRowsQuery := regexp.QuoteMeta("SELECT TABLE_ROWS FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?")
+	countLogsQuery := regexp.QuoteMeta("SELECT count(*) FROM `logs`")
+	countItemsQuery := regexp.QuoteMeta("SELECT count(*) FROM `log_items`")
 
 	mock.ExpectQuery(maxLogIDQuery).WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(3))
-	mock.ExpectQuery(tableRowsQuery).WithArgs("logs").WillReturnRows(sqlmock.NewRows([]string{"TABLE_ROWS"}).AddRow(88))
 	mock.ExpectQuery(maxItemIDQuery).WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(4))
-	mock.ExpectQuery(tableRowsQuery).WithArgs("log_items").WillReturnRows(sqlmock.NewRows([]string{"TABLE_ROWS"}).AddRow(99))
+	mock.ExpectQuery(countLogsQuery).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectQuery(countItemsQuery).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
 
 	got, err := service.LogGetInfo(op)
 	if err != nil {
 		t.Fatalf("LogGetInfo() error = %v", err)
 	}
 
-	want := []int{3, 4, 88, 99}
+	want := []int{3, 4, 2, 3}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LogGetInfo() = %v, want %v", got, want)
 	}
 }
 
-func TestLogGetInfoUsesPostgreSQLTableRows(t *testing.T) {
+func TestLogGetInfoUsesExactCountsForPostgreSQL(t *testing.T) {
 	op, mock := newLogInfoPostgreSQLTestOperator(t)
 	maxLogIDQuery := regexp.QuoteMeta(`SELECT MAX(id) FROM "logs"`)
 	maxItemIDQuery := regexp.QuoteMeta(`SELECT MAX(id) FROM "log_items"`)
-	tableRowsQuery := regexp.QuoteMeta("SELECT reltuples::BIGINT FROM pg_class WHERE oid = $1::regclass")
+	countLogsQuery := regexp.QuoteMeta(`SELECT count(*) FROM "logs"`)
+	countItemsQuery := regexp.QuoteMeta(`SELECT count(*) FROM "log_items"`)
 
 	mock.ExpectQuery(maxLogIDQuery).WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(3))
-	mock.ExpectQuery(tableRowsQuery).WithArgs("logs").WillReturnRows(sqlmock.NewRows([]string{"reltuples"}).AddRow(88))
 	mock.ExpectQuery(maxItemIDQuery).WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(4))
-	mock.ExpectQuery(tableRowsQuery).WithArgs("log_items").WillReturnRows(sqlmock.NewRows([]string{"reltuples"}).AddRow(99))
+	mock.ExpectQuery(countLogsQuery).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectQuery(countItemsQuery).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
 
 	got, err := service.LogGetInfo(op)
 	if err != nil {
 		t.Fatalf("LogGetInfo() error = %v", err)
 	}
 
-	want := []int{3, 4, 88, 99}
+	want := []int{3, 4, 2, 3}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LogGetInfo() = %v, want %v", got, want)
 	}
 }
 
-func TestLogGetInfoFallsBackToMaxIDWhenMetadataUnavailable(t *testing.T) {
+func TestLogGetInfoFallsBackToMaxIDForNonSQLiteTotals(t *testing.T) {
 	for _, dbType := range []string{constant.MYSQL, constant.POSTGRESQL, "pgsql"} {
 		t.Run(dbType, func(t *testing.T) {
 			db := newLogInfoTestDB(t)
@@ -129,7 +132,7 @@ func TestLogGetInfoFallsBackToMaxIDWhenMetadataUnavailable(t *testing.T) {
 				t.Fatalf("LogGetInfo() error = %v", err)
 			}
 
-			want := []int{3, 4, 3, 4}
+			want := []int{3, 4, 2, 3}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("LogGetInfo() = %v, want %v", got, want)
 			}

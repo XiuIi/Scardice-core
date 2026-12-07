@@ -131,6 +131,16 @@ func storyDelLog(c echo.Context) error {
 	if groupID == "" || name == "" {
 		return c.JSON(http.StatusBadRequest, false)
 	}
+	// 正在记录的当前日志不能直接删：群的 LogCurID/LogCurName/LogOn 仍指向它，
+	// 重启或下一条消息会按名字重建，表面删除、实际又回来。先让用户 .log off。
+	if myDice.ImSession != nil && myDice.ImSession.ServiceAtNew != nil {
+		if group, ok := myDice.ImSession.ServiceAtNew.Load(groupID); ok && group != nil {
+			state := group.GetLogState()
+			if state.On && state.Name == name {
+				return Error(&c, "该日志正在记录中，请先在群里发送 .log off 关闭记录后再删除", Response{})
+			}
+		}
+	}
 	err := service.LogDelete(myDice.DBOperator, groupID, name)
 	if err != nil {
 		if errors.Is(err, service.ErrLogNotFound) {

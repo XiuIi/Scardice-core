@@ -147,18 +147,29 @@ func (p *PlatformAdapterOnebot) SetEnable(enable bool) {
 	}
 }
 
-func (p *PlatformAdapterOnebot) QuitGroup(_ *MsgContext, id string) {
-	if p.sendEmitter != nil {
+func (p *PlatformAdapterOnebot) QuitGroup(ctx *MsgContext, id string) {
+	if err := p.QuitGroupWithResult(ctx, id); err != nil {
 		gid := ExtractQQEmitterGroupID(id)
-		err := p.sendEmitter.QuitGroup(p.ctx, gid)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				p.logger.Warnf("QuitGroup 超时: group=%s gid=%d err=%v", id, gid, err)
-			} else {
-				p.logger.Warnf("QuitGroup 失败: group=%s gid=%d err=%v", id, gid, err)
-			}
+		if errors.Is(err, context.DeadlineExceeded) {
+			p.logger.Warnf("QuitGroup 超时: group=%s gid=%d err=%v", id, gid, err)
+		} else {
+			p.logger.Warnf("QuitGroup 失败: group=%s gid=%d err=%v", id, gid, err)
 		}
 	}
+}
+
+func (p *PlatformAdapterOnebot) QuitGroupWithResult(_ *MsgContext, id string) error {
+	if p.sendEmitter == nil {
+		return errors.New("OneBot 消息通道尚未就绪")
+	}
+	if p.ctx == nil {
+		return errors.New("OneBot 上下文尚未就绪")
+	}
+	gid := ExtractQQEmitterGroupID(id)
+	if gid == 0 {
+		return fmt.Errorf("无效的群号: %s", id)
+	}
+	return p.sendEmitter.QuitGroup(p.ctx, gid)
 }
 
 // SendToPerson 这几个到时候直接调用SendSegment的方法来处理，为以后铺路

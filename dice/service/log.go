@@ -33,43 +33,40 @@ var ErrLogNotFound = errors.New("日志不存在")
 // 这里不建唯一索引，避免历史库里已有重复行导致迁移失败。
 var logAppendDedupeMu sync.Mutex
 
-// LogGetInfo 查询日志简略信息（近似估算）
-// 返回值保持原结构：logs 最大 ID、log_items 最大 ID、logs 近似行数、log_items 近似行数。
+// LogGetInfo 查询日志简略信息。
+// 返回值：累计创建过的 logs 数、累计写入过的 log_items 数、当前 logs 行数、当前 log_items 行数。
+// “累计”在 SQLite 上取 AUTOINCREMENT 的 sqlite_sequence（删除不回退），
+// 其他数据库没有等价计数器，退回 MAX(id)。“现有”使用精确 COUNT(*)，
+// 保证删除后统计会下降。
 func LogGetInfo(operator engine2.DatabaseOperator) ([]int, error) {
 	db := operator.GetLogDB(constant.READ)
 	dbType := operator.Type()
-	logMaxID, logRows, err := logTableApproxInfo(db, dbType, "logs", &model.LogInfo{})
+	logTotal, err := logTableTotalEver(db, dbType, "logs", &model.LogInfo{})
 	if err != nil {
 		return nil, err
 	}
-	itemMaxID, itemRows, err := logTableApproxInfo(db, dbType, "log_items", &model.LogOneItem{})
+	itemTotal, err := logTableTotalEver(db, dbType, "log_items", &model.LogOneItem{})
 	if err != nil {
 		return nil, err
 	}
-	return []int{int(logMaxID), int(itemMaxID), int(logRows), int(itemRows)}, nil
+	logCurrent, err := queryRowCount(db, &model.LogInfo{})
+	if err != nil {
+		return nil, err
+	}
+	itemCurrent, err := queryRowCount(db, &model.LogOneItem{})
+	if err != nil {
+		return nil, err
+	}
+	return []int{int(logTotal), int(itemTotal), int(logCurrent), int(itemCurrent)}, nil
 }
 
-func logTableApproxInfo(db *gorm.DB, dbType string, tableName string, modelValue interface{}) (maxID int64, rows int64, err error) {
-	maxID, err = queryMaxID(db, modelValue)
-	if err != nil {
-		return 0, 0, err
-	}
-	rows = maxID
-	switch dbType {
-	case constant.SQLITE:
+func logTableTotalEver(db *gorm.DB, dbType string, tableName string, modelValue interface{}) (int64, error) {
+	if dbType == constant.SQLITE {
 		if seq, ok := querySQLiteSequence(db, tableName); ok {
-			rows = seq
-		}
-	case constant.MYSQL:
-		if tableRows, ok := queryMySQLTableRows(db, tableName); ok {
-			rows = tableRows
-		}
-	case constant.POSTGRESQL, "pgsql":
-		if tableRows, ok := queryPostgreSQLTableRows(db, tableName); ok {
-			rows = tableRows
+			return seq, nil
 		}
 	}
-	return maxID, rows, nil
+	return queryMaxID(db, modelValue)
 }
 
 func querySQLiteSequence(db *gorm.DB, tableName string) (int64, bool) {
@@ -80,25 +77,12 @@ func querySQLiteSequence(db *gorm.DB, tableName string) (int64, bool) {
 	return seq.Int64, seq.Valid
 }
 
-func queryMySQLTableRows(db *gorm.DB, tableName string) (int64, bool) {
-	var rows sql.NullInt64
-	err := db.Raw(
-		"SELECT TABLE_ROWS FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
-		tableName,
-	).Scan(&rows).Error
-	if err != nil || !rows.Valid || rows.Int64 < 0 {
-		return 0, false
+func queryRowCount(db *gorm.DB, modelValue interface{}) (int64, error) {
+	var count int64
+	if err := db.Model(modelValue).Count(&count).Error; err != nil {
+		return 0, err
 	}
-	return rows.Int64, true
-}
-
-func queryPostgreSQLTableRows(db *gorm.DB, tableName string) (int64, bool) {
-	var rows sql.NullInt64
-	err := db.Raw("SELECT reltuples::BIGINT FROM pg_class WHERE oid = ?::regclass", tableName).Scan(&rows).Error
-	if err != nil || !rows.Valid || rows.Int64 < 0 {
-		return 0, false
-	}
-	return rows.Int64, true
+	return count, nil
 }
 
 func queryMaxID(db *gorm.DB, modelValue interface{}) (int64, error) {

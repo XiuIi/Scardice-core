@@ -301,41 +301,62 @@ func groupQuit(c echo.Context) error {
 	}{}
 	err := c.Bind(&v)
 	if err != nil {
-		return c.String(430, "")
+		return Error(&c, "请求参数无效", Response{})
+	}
+	if myDice.ImSession == nil || myDice.ImSession.ServiceAtNew == nil {
+		return Error(&c, "会话尚未初始化，请稍后重试", Response{})
 	}
 
 	// 不太好弄，主要会出现多个帐号在群的情况
 	group, exists := myDice.ImSession.ServiceAtNew.Load(v.GroupID)
-	if !exists {
-		return c.String(430, "")
+	if !exists || group == nil {
+		return Error(&c, "群组不存在或尚未加载，请刷新后重试", Response{})
 	}
 
+	var target *dice.EndPointInfo
 	for _, ep := range myDice.ImSession.EndPointsRawSnapshot() {
-		if ep.UserID != v.DiceID {
-			continue
+		if ep != nil && ep.UserID == v.DiceID {
+			target = ep
+			break
 		}
-		// 就是这个
-		_txt := fmt.Sprintf("Master后台操作退群: 于群组<%s>(%s)中告别", group.GroupName, group.GroupID)
-		myDice.Logger.Info(_txt)
-
-		ctx := &dice.MsgContext{Dice: myDice, EndPoint: ep, Session: myDice.ImSession}
-		ctx.Notice(_txt, dice.NoticeTypeGroup)
-		// dice.SetBotOffAtGroup(ctx, group.GroupId)
-
-		if !v.Silence {
-			txtPost := dice.DiceFormatTmpl(ctx, "核心:提示_手动退群前缀")
-			if v.ExtraText != "" {
-				txtPost += "\n骰主留言: " + v.ExtraText
-			}
-			dice.ReplyGroup(ctx, &dice.Message{GroupID: v.GroupID}, txtPost)
-		}
-
-		group.DiceIDExistsMap.Delete(v.DiceID)
-		time.Sleep(6 * time.Second)
-		group.MarkDirty(myDice)
-
-		ep.Adapter.QuitGroup(ctx, v.GroupID)
-		return c.String(http.StatusOK, "")
 	}
-	return c.String(430, "")
+	if target == nil {
+		return Error(&c, "未找到该账号对应的协议端，可能已删除或尚未加载", Response{})
+	}
+	if !target.Enable {
+		return Error(&c, "该账号未启用，无法退群", Response{})
+	}
+	if target.State != dice.StateConnected {
+		return Error(&c, "该账号当前未连接，无法退群", Response{})
+	}
+	if !dice.AdapterSupportsQuitGroup(target) {
+		return Error(&c, "当前协议端不支持退群，请手动操作", Response{})
+	}
+
+	_txt := fmt.Sprintf("Master后台操作退群: 于群组<%s>(%s)中告别", group.GroupName, group.GroupID)
+	myDice.Logger.Info(_txt)
+
+	ctx := &dice.MsgContext{Dice: myDice, EndPoint: target, Session: myDice.ImSession}
+	ctx.Notice(_txt, dice.NoticeTypeGroup)
+	// dice.SetBotOffAtGroup(ctx, group.GroupId)
+
+	if !v.Silence {
+		txtPost := dice.DiceFormatTmpl(ctx, "核心:提示_手动退群前缀")
+		if v.ExtraText != "" {
+			txtPost += "\n骰主留言: " + v.ExtraText
+		}
+		dice.ReplyGroup(ctx, &dice.Message{GroupID: v.GroupID}, txtPost)
+	}
+
+	time.Sleep(6 * time.Second)
+	if quitter, ok := target.Adapter.(dice.GroupQuitResultAdapter); ok {
+		if err := quitter.QuitGroupWithResult(ctx, v.GroupID); err != nil {
+			return Error(&c, "退群失败："+err.Error(), Response{})
+		}
+	} else {
+		target.Adapter.QuitGroup(ctx, v.GroupID)
+	}
+	group.DiceIDExistsMap.Delete(v.DiceID)
+	group.MarkDirty(myDice)
+	return Success(&c, Response{})
 }
