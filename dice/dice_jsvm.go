@@ -1850,6 +1850,15 @@ func (d *Dice) JsLoadScripts() int {
 		}
 	}
 
+	// 用户主动禁用的脚本不会被加载，它们的依赖问题不应算作本次重载失败，
+	// 否则一个禁用脚本缺依赖就会让“重载成功才播音效”永远不成立。
+	disabledKeys := make(map[string]bool)
+	for _, jsInfo := range jsInfos {
+		if !jsInfo.Enable {
+			disabledKeys[jsInfo.Author+":"+jsInfo.Name] = true
+		}
+	}
+
 	// 检查依赖是否满足
 	d.UpdateJsReloadProgress("dependency_check", "正在检查 JS 插件依赖", 0, len(jsInfos), 50, "")
 	unloadKeySet := make(map[string]bool)
@@ -1882,6 +1891,12 @@ func (d *Dice) JsLoadScripts() int {
 			keys = append(keys, key)
 		}
 		d.Logger.Warnf("插件「%s」拒绝加载：\n%s", strings.Join(keys, "、"), strings.Join(unloadInfos, "\n"))
+	}
+	unloadFailures := 0
+	for key := range unloadKeySet {
+		if !disabledKeys[key] {
+			unloadFailures++
+		}
 	}
 
 	// 按顺序加载
@@ -1919,7 +1934,7 @@ func (d *Dice) JsLoadScripts() int {
 		}
 	}
 	d.UpdateJsReloadProgress("load_done", fmt.Sprintf("JS 插件加载完成，共 %d 个", len(sortedJsInfos)), len(sortedJsInfos), len(sortedJsInfos), 90, "")
-	return failedFiles + packageFailures + len(unloadKeySet) + runtimeFailures
+	return failedFiles + packageFailures + unloadFailures + runtimeFailures
 }
 
 // JsReloadResult 描述一次 JS 重载的失败情况。

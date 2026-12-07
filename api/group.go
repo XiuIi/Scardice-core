@@ -284,6 +284,9 @@ func groupLocalDataDelete(c echo.Context) error {
 	})
 }
 
+// groupQuitDelay 是退群请求前等待退群留言送达的时间；测试中可置零。
+var groupQuitDelay = 6 * time.Second
+
 func groupQuit(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
@@ -348,15 +351,20 @@ func groupQuit(c echo.Context) error {
 		dice.ReplyGroup(ctx, &dice.Message{GroupID: v.GroupID}, txtPost)
 	}
 
-	time.Sleep(6 * time.Second)
+	time.Sleep(groupQuitDelay)
+	var quitErr error
 	if quitter, ok := target.Adapter.(dice.GroupQuitResultAdapter); ok {
-		if err := quitter.QuitGroupWithResult(ctx, v.GroupID); err != nil {
-			return Error(&c, "退群失败："+err.Error(), Response{})
-		}
+		quitErr = quitter.QuitGroupWithResult(ctx, v.GroupID)
 	} else {
 		target.Adapter.QuitGroup(ctx, v.GroupID)
 	}
+	// 退群请求已经发出，无论成功与否都清掉本地存在记录：
+	// 平台实际已退群但响应超时/丢失时，避免按钮常驻、每次点击都失败；
+	// 若其实没有退成，该账号下一条群消息会把自己重新写回 DiceIDExistsMap。
 	group.DiceIDExistsMap.Delete(v.DiceID)
 	group.MarkDirty(myDice)
+	if quitErr != nil {
+		return Error(&c, "退群失败："+quitErr.Error(), Response{})
+	}
 	return Success(&c, Response{})
 }

@@ -2,15 +2,25 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/labstack/echo/v4"
+	"go.uber.org/zap"
 
 	"Scardice-core/dice"
 )
+
+type groupQuitFailAdapter struct {
+	dice.PlatformAdapter
+}
+
+func (a *groupQuitFailAdapter) QuitGroupWithResult(_ *dice.MsgContext, _ string) error {
+	return errors.New("模拟协议端退群失败")
+}
 
 func newGroupQuitTestDice(t *testing.T, endpoints []*dice.EndPointInfo) string {
 	t.Helper()
@@ -26,6 +36,7 @@ func newGroupQuitTestDice(t *testing.T, endpoints []*dice.EndPointInfo) string {
 	testDice := &dice.Dice{
 		Parent:    manager,
 		ImSession: imSession,
+		Logger:    zap.NewNop().Sugar(),
 	}
 	manager.Dice = []*dice.Dice{testDice}
 
@@ -111,5 +122,31 @@ func TestGroupQuitRejectsUnsupportedAdapter(t *testing.T) {
 	_, resp := callGroupQuit(t, token)
 	if resp["result"] != false || resp["err"] == "" {
 		t.Fatalf("response = %v, want result:false with err", resp)
+	}
+}
+
+func TestGroupQuitClearsLocalStateWhenAdapterFails(t *testing.T) {
+	endpoint := &dice.EndPointInfo{
+		EndPointInfoBase: dice.EndPointInfoBase{UserID: "QQ:1", Enable: true, State: dice.StateConnected},
+		Adapter:          &groupQuitFailAdapter{},
+	}
+	token := newGroupQuitTestDice(t, []*dice.EndPointInfo{endpoint})
+	group := &dice.GroupInfo{GroupID: "QQ-Group:test", DiceIDExistsMap: new(dice.SyncMap[string, bool])}
+	group.DiceIDExistsMap.Store("QQ:1", true)
+	myDice.ImSession.ServiceAtNew.Store("QQ-Group:test", group)
+
+	oldDelay := groupQuitDelay
+	groupQuitDelay = 0
+	t.Cleanup(func() { groupQuitDelay = oldDelay })
+
+	status, resp := callGroupQuit(t, token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", status)
+	}
+	if resp["result"] != false || resp["err"] == "" {
+		t.Fatalf("response = %v, want result:false with err", resp)
+	}
+	if group.DiceIDExistsMap.Exists("QQ:1") {
+		t.Fatal("退群失败后本地账号存在记录应被清理，避免按钮常驻")
 	}
 }

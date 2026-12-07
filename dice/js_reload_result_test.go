@@ -47,3 +47,18 @@ func TestJsLoadScriptsSucceedsWithoutFailures(t *testing.T) {
 		t.Fatalf("JsLoadScripts() = %d, want 0", failures)
 	}
 }
+
+func TestJsLoadScriptsIgnoresDisabledScriptDependencyFailure(t *testing.T) {
+	root := switchToTempWorkdir(t)
+	dataDir := filepath.Join(root, "dicedata")
+	writeTestJsScript(t, dataDir, "disabled.js", "// ==UserScript==\n// @name Disabled\n// @version 1.0.0\n// @author tester\n// @depends missing:plugin:>=1.0.0\n// ==/UserScript==\n")
+
+	d := &Dice{
+		Logger:     zap.NewNop().Sugar(),
+		BaseConfig: BaseConfig{DataDir: dataDir},
+	}
+	d.Config.DisabledJsScripts = map[string]bool{"Disabled": true}
+	if failures := d.JsLoadScripts(); failures != 0 {
+		t.Fatalf("JsLoadScripts() = %d, want 0（禁用脚本的依赖问题不应计入重载失败）", failures)
+	}
+}
