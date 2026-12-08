@@ -113,7 +113,7 @@ func validateDiceConfigJSON(m map[string]interface{}) error {
 	}
 	numberOrStringKeys := []string{
 		"diskSpaceNoticeThresholdMB", "diskSpaceNoticeCooldownMinutes",
-		"logSizeNoticeCount", "quitInactiveThreshold",
+		"logSizeNoticeCount", "quitInactiveThreshold", "uiPasswordIterations",
 	}
 	floatKeys := []string{
 		"personalBurst", "groupBurst", "spamSameCommandWindowSec",
@@ -595,9 +595,25 @@ func DiceConfigSet(c echo.Context) error {
 
 	if val, ok := jsonMap["uiPassword"]; ok {
 		if !dm.JustForTest {
-			myDice.Parent.UIPasswordHash = val.(string)
-			// 清空所有现有的访问令牌，强制重新登录
-			myDice.Parent.AccessTokens = dice.SyncMap[string, bool]{}
+			hash, _ := val.(string)
+			if hash == "" && isPublicServeAddress(myDice.Parent.ServeAddress) {
+				return Error(&c, "公网监听时不能清空 UI 密码，请先改为本机监听", Response{})
+			}
+			if hash != "" {
+				iterations := myDice.Parent.UIPasswordIterations
+				switch v := jsonMap["uiPasswordIterations"].(type) {
+				case float64:
+					iterations = int(v)
+				case string:
+					if n, err := strconv.Atoi(v); err == nil {
+						iterations = n
+					}
+				}
+				myDice.Parent.UIPasswordIterations = dice.NormalizeUIPasswordIterations(iterations)
+			}
+			myDice.Parent.UIPasswordHash = hash
+			// 原地清空所有令牌，避免复制包含 sync.Map 的结构体。
+			myDice.Parent.AccessTokens.Clear()
 		}
 	}
 

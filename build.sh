@@ -987,35 +987,10 @@ if [[ $DEV_MODE -eq 1 ]]; then
 	exit 0
 fi
 
-echo "[Build] 更新 submodule 到远端最新提交"
-if ! git submodule update --init --recursive --remote; then
-	echo "[Build] 警告：远端 submodule 更新失败（网络/SSL），回退到本地已有提交"
-	git submodule update --init --recursive || true
-
-	for local_ui in "$ROOT_DIR/../Scardice-ui" "$HOME/Scardice-ui"; do
-		if [[ -f "$local_ui/package.json" && -d "$local_ui/.git" ]]; then
-			local_ui_head="$(git -C "$local_ui" rev-parse HEAD 2>/dev/null || true)"
-			if [[ -n "$local_ui_head" ]]; then
-				echo "[Build] 使用本地 UI 仓库同步 Scardice-ui：$local_ui @ ${local_ui_head:0:7}"
-				mkdir -p "$UI_SUBMODULE_DIR"
-				if [[ ! -e "$UI_SUBMODULE_DIR/.git" ]]; then
-					git clone --no-checkout "$local_ui" "$UI_SUBMODULE_DIR" || true
-				fi
-				if git -C "$UI_SUBMODULE_DIR" fetch --no-tags "$local_ui" "+HEAD:refs/remotes/local-ui/HEAD" 2>/dev/null ||
-					git -C "$UI_SUBMODULE_DIR" fetch --no-tags "$local_ui" HEAD 2>/dev/null; then
-					git -C "$UI_SUBMODULE_DIR" checkout --force "$local_ui_head" || true
-				else
-					rsync -a --delete \
-						--exclude '.git' \
-						--exclude 'node_modules' \
-						--exclude 'dist' \
-						"$local_ui"/ "$UI_SUBMODULE_DIR"/ || true
-					git -C "$UI_SUBMODULE_DIR" checkout --force "$local_ui_head" 2>/dev/null || true
-				fi
-			fi
-			break
-		fi
-	done
+echo "[Build] 按 gitlink 固定 submodule 提交"
+if ! git submodule update --init --recursive; then
+	echo "[Build] 错误：submodule 初始化失败。为保证同一 Core 提交构建出相同的 UI 与内置资源，不再回退到本地任意提交。"
+	exit 1
 fi
 
 if [[ ! -f "$UI_SUBMODULE_DIR/package.json" ]]; then
@@ -1029,6 +1004,11 @@ if [[ ! -d "$BUILTINS_SUBMODULE_DIR/data" ]]; then
 fi
 
 UI_COMMIT="$(git -C "$UI_SUBMODULE_DIR" rev-parse HEAD)"
+UI_GITLINK="$(git rev-parse HEAD:Scardice-ui 2>/dev/null || true)"
+if [[ -n "$UI_GITLINK" && "$UI_COMMIT" != "$UI_GITLINK" ]]; then
+	echo "[Build] 错误：Scardice-ui 当前提交 $UI_COMMIT 与 Core 记录的 $UI_GITLINK 不一致"
+	exit 1
+fi
 if [[ -f "$UI_SUBMODULE_DIR/pnpm-lock.yaml" ]]; then
 	UI_LOCK_HASH="$(calc_file_hash "$UI_SUBMODULE_DIR/pnpm-lock.yaml")"
 elif [[ -f "$UI_SUBMODULE_DIR/package-lock.json" ]]; then

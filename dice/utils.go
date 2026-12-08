@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -137,6 +138,32 @@ func generateCryptoToken(n int) (string, error) {
 		return "", err
 	}
 	return base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(b), nil
+}
+
+// GenerateUIToken 生成带过期时间的 WebUI 管理 Token。
+// 格式为 <crypto-random>:<unix-expire>，过期时间由 doAuth 校验。
+func GenerateUIToken(ttl time.Duration) (string, error) {
+	randomPart, err := generateCryptoToken(32)
+	if err != nil {
+		return "", err
+	}
+	if ttl <= 0 {
+		ttl = 7 * 24 * time.Hour
+	}
+	return randomPart + ":" + strconv.FormatInt(time.Now().Add(ttl).Unix(), 10), nil
+}
+
+// UITokenValid 判断 Token 是否仍在有效期内。格式不合法一律视为失效。
+func UITokenValid(token string) bool {
+	idx := strings.LastIndex(token, ":")
+	if idx <= 0 || idx == len(token)-1 {
+		return false
+	}
+	expireAt, err := strconv.ParseInt(token[idx+1:], 10, 64)
+	if err != nil || expireAt <= 0 {
+		return false
+	}
+	return time.Now().Unix() < expireAt
 }
 
 func JSONNumberUnmarshal(data []byte, v interface{}) error {

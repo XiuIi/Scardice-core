@@ -3,6 +3,7 @@ package dice
 import (
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"Scardice-core/message"
 	"Scardice-core/utils"
@@ -16,7 +17,26 @@ type HTTPSimpleMessage struct {
 
 type PlatformAdapterHTTP struct {
 	EndPoint      *EndPointInfo
+	recentMu      sync.Mutex
 	RecentMessage []HTTPSimpleMessage
+}
+
+func (pa *PlatformAdapterHTTP) appendRecentMessages(items ...HTTPSimpleMessage) {
+	pa.recentMu.Lock()
+	pa.RecentMessage = append(pa.RecentMessage, items...)
+	pa.recentMu.Unlock()
+}
+
+// DrainRecentMessages 取走当前待展示消息并清空缓冲。
+func (pa *PlatformAdapterHTTP) DrainRecentMessages() []HTTPSimpleMessage {
+	pa.recentMu.Lock()
+	defer pa.recentMu.Unlock()
+	items := pa.RecentMessage
+	pa.RecentMessage = []HTTPSimpleMessage{}
+	if items == nil {
+		items = []HTTPSimpleMessage{}
+	}
+	return items
 }
 
 func (pa *PlatformAdapterHTTP) SendSegmentToGroup(ctx *MsgContext, groupID string, msg []message.IMessageElement, flag string) {
@@ -37,11 +57,25 @@ func (pa *PlatformAdapterHTTP) DoRelogin() bool {
 
 func (pa *PlatformAdapterHTTP) SetEnable(_ bool) {}
 
-func (pa *PlatformAdapterHTTP) SendToPerson(ctx *MsgContext, uid string, text string, flag string) {
-	sp := utils.SplitLongText(text, 300, utils.DefaultSplitPaginationHint)
-	for _, sub := range sp {
-		pa.RecentMessage = append(pa.RecentMessage, HTTPSimpleMessage{uid, sub, "private"})
+// messageSplitLen 返回当前指令测试请求的分段长度；未指定时沿用 300。
+func (pa *PlatformAdapterHTTP) messageSplitLen(ctx *MsgContext) int {
+	if ctx != nil && ctx.messageSplitLen != nil {
+		n := *ctx.messageSplitLen
+		if n < 0 {
+			return 0
+		}
+		return n
 	}
+	return 300
+}
+
+func (pa *PlatformAdapterHTTP) SendToPerson(ctx *MsgContext, uid string, text string, flag string) {
+	sp := utils.SplitLongText(text, pa.messageSplitLen(ctx), utils.DefaultSplitPaginationHint)
+	items := make([]HTTPSimpleMessage, 0, len(sp))
+	for _, sub := range sp {
+		items = append(items, HTTPSimpleMessage{uid, sub, "private"})
+	}
+	pa.appendRecentMessages(items...)
 	pa.EndPoint.Session.OnMessageSend(ctx, &Message{
 		MessageType: "private",
 		Platform:    "UI",
@@ -54,10 +88,12 @@ func (pa *PlatformAdapterHTTP) SendToPerson(ctx *MsgContext, uid string, text st
 }
 
 func (pa *PlatformAdapterHTTP) SendToGroup(ctx *MsgContext, uid string, text string, flag string) {
-	sp := utils.SplitLongText(text, 300, utils.DefaultSplitPaginationHint)
+	sp := utils.SplitLongText(text, pa.messageSplitLen(ctx), utils.DefaultSplitPaginationHint)
+	items := make([]HTTPSimpleMessage, 0, len(sp))
 	for _, sub := range sp {
-		pa.RecentMessage = append(pa.RecentMessage, HTTPSimpleMessage{uid, sub, "group"})
+		items = append(items, HTTPSimpleMessage{uid, sub, "group"})
 	}
+	pa.appendRecentMessages(items...)
 	pa.EndPoint.Session.OnMessageSend(ctx, &Message{
 		MessageType: "group",
 		Platform:    "UI",

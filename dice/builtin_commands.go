@@ -1449,6 +1449,10 @@ func (d *Dice) registerCoreCommands() {
 				ReplyToSender(ctx, msg, "开始下载新版本，完成后将自动进行一次备份")
 				go func() {
 					ret := <-dm.UpdateDownloadedChan
+					if ret != "" {
+						ReplyToSender(ctx, msg, "升级失败，原因: "+ret)
+						return
+					}
 
 					if ctx.IsPrivate {
 						ctx.Dice.Config.UpgradeWindowID = msg.Sender.UserID
@@ -1460,19 +1464,19 @@ func (d *Dice) registerCoreCommands() {
 
 					bakFn, bakErr := ctx.Dice.Parent.Backup(BackupSelectionAll, false)
 					if bakErr != nil {
-						ctx.Dice.Logger.Errorf("升级前备份失败，跳过备份复制: %v", bakErr)
-					} else {
-						tmpPath := path.Join(os.TempDir(), bakFn)
-						_ = os.MkdirAll(path.Dir(tmpPath), 0o755)
-						ctx.Dice.Logger.Infof("将备份文件复制到此路径: %s", tmpPath)
-						_ = cp.Copy(bakFn, tmpPath)
+						dm.UpdateConfirmChan <- false
+						ctx.Dice.Logger.Errorf("升级前备份失败，已取消升级: %v", bakErr)
+						ReplyToSender(ctx, msg, "升级前备份失败，已取消升级，原因: "+bakErr.Error())
+						return
 					}
-
-					if ret == "" {
-						ReplyToSender(ctx, msg, "准备开始升级，服务即将离线")
-					} else {
-						ReplyToSender(ctx, msg, "升级失败，原因: "+ret)
+					tmpPath := path.Join(os.TempDir(), bakFn)
+					_ = os.MkdirAll(path.Dir(tmpPath), 0o755)
+					ctx.Dice.Logger.Infof("将备份文件复制到此路径: %s", tmpPath)
+					if copyErr := cp.Copy(bakFn, tmpPath); copyErr != nil {
+						ctx.Dice.Logger.Warnf("备份文件复制到临时目录失败（原备份仍在）: %v", copyErr)
 					}
+					dm.UpdateConfirmChan <- true
+					ReplyToSender(ctx, msg, "准备开始升级，服务即将离线")
 				}()
 				dm.UpdateRequestChan <- d
 			case "reboot":

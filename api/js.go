@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/dop251/goja"
 	"github.com/labstack/echo/v4"
@@ -14,6 +16,8 @@ import (
 	"Scardice-core/dice"
 	"Scardice-core/utils"
 )
+
+const jsExecTimeout = 30 * time.Second
 
 func jsExec(c echo.Context) error {
 	if !doAuth(c) {
@@ -41,39 +45,86 @@ func jsExec(c echo.Context) error {
 	}
 
 	source := "(function(exports, require, module) {" + v.Value + "\n})()"
+	if myDice.ExtLoopManager == nil || myDice.JsPrinter == nil {
+		return c.JSON(200, map[string]interface{}{
+			"result":  false,
+			"err":     "JS 运行环境未初始化",
+			"outputs": []string{},
+		})
+	}
 	loop := myDice.ExtLoopManager.GetWebLoop()
-	waitRun := make(chan int, 1)
+	if loop == nil {
+		return c.JSON(200, map[string]interface{}{
+			"result":  false,
+			"err":     "JS 运行环境未启动",
+			"outputs": []string{},
+		})
+	}
 
-	var ret goja.Value
-	myDice.JsPrinter.RecordStart()
-	loop.RunOnLoop(func(vm *goja.Runtime) {
+	type execResult struct {
+		ret     goja.Value
+		err     error
+		outputs []string
+	}
+	waitRun := make(chan execResult, 1)
+	var execVM atomic.Pointer[goja.Runtime]
+
+	accepted := loop.RunOnLoop(func(vm *goja.Runtime) {
+		execVM.Store(vm)
+		myDice.JsPrinter.BeginExecution()
+		var ret goja.Value
+		var runErr error
 		defer func() {
 			// 防止崩掉进程
 			if r := recover(); r != nil {
-				// fmt.Println("xx", r.(goja.Exception))
 				myDice.JsPrinter.Error(fmt.Sprintf("JS脚本报错: %v", r))
+				runErr = fmt.Errorf("JS脚本报错: %v", r)
 			}
-			waitRun <- 1
+			waitRun <- execResult{ret: ret, err: runErr, outputs: myDice.JsPrinter.EndExecution()}
 		}()
-		ret, err = vm.RunString(source)
+		ret, runErr = vm.RunString(source)
 	})
-	<-waitRun
-	outputs := myDice.JsPrinter.RecordEnd()
+	if !accepted {
+		return c.JSON(200, map[string]interface{}{
+			"result":  false,
+			"err":     "JS 运行环境未启动或正在重启",
+			"outputs": []string{},
+		})
+	}
+
+	var result execResult
+	select {
+	case result = <-waitRun:
+	case <-time.After(jsExecTimeout):
+		if vm := execVM.Load(); vm != nil {
+			vm.Interrupt("JS 执行超时")
+		}
+		return c.JSON(200, map[string]interface{}{
+			"result":  false,
+			"err":     "JS 执行超时（30 秒），已中断",
+			"outputs": []string{},
+		})
+	case <-c.Request().Context().Done():
+		if vm := execVM.Load(); vm != nil {
+			vm.Interrupt("请求已取消")
+		}
+		return nil
+	}
 
 	var retFinal interface{}
-	if ret != nil {
-		retFinal = ret.Export()
+	if result.ret != nil {
+		retFinal = result.ret.Export()
 	}
 
 	var errText interface{}
-	if err != nil {
-		errText = err.Error()
+	if result.err != nil {
+		errText = result.err.Error()
 	}
 
 	resp := c.JSON(200, map[string]interface{}{
 		"result":  true,
 		"ret":     retFinal,
-		"outputs": outputs,
+		"outputs": result.outputs,
 		"err":     errText,
 	})
 
@@ -84,18 +135,46 @@ func jsGetRecord(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
 	}
-	if !myDice.Config.JsEnable {
+	if !myDice.Config.JsEnable || myDice.JsPrinter == nil {
 		resp := c.JSON(200, map[string]interface{}{
 			"outputs": []string{},
 		})
 		return resp
 	}
 
-	outputs := myDice.JsPrinter.RecordEnd()
+	outputs := myDice.JsPrinter.DrainLive(true)
 	resp := c.JSON(200, map[string]interface{}{
 		"outputs": outputs,
 	})
 	return resp
+}
+
+func jsRecordStart(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
+	if myDice.JsPrinter == nil {
+		return c.JSON(http.StatusOK, map[string]interface{}{
+			"result": false,
+			"err":    "JS 运行环境未初始化",
+		})
+	}
+	myDice.JsPrinter.StartLive()
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"result": true,
+	})
+}
+
+func jsRecordStop(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
+	if myDice.JsPrinter != nil {
+		myDice.JsPrinter.StopLive()
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"result": true,
+	})
 }
 
 func jsDelete(c echo.Context) error {
@@ -145,14 +224,29 @@ func jsReload(c echo.Context) error {
 	// TODO:用户提示模式？
 	locked := myDice.JsReloadLock.TryLock()
 	if !locked {
-		return c.NoContent(400)
+		return c.JSON(http.StatusConflict, map[string]interface{}{
+			"status":  "busy",
+			"message": "JS 正在重载中，请稍候",
+		})
 	}
 	defer myDice.JsReloadLock.Unlock()
 	result := myDice.JsReload()
 	if result.OK() && myDice.Config.JsEnable && myDice.Config.StartupSoundEnable {
 		bootsound.PlayEventRepeat(bootsound.EventJSLoaded)
 	}
-	return c.NoContent(200)
+	status := result.Status()
+	message := "JS 重载完成"
+	if status == "partial_failure" {
+		message = fmt.Sprintf("JS 重载完成，但有 %d 个脚本加载失败", result.Failures)
+	} else if status == "failed" {
+		message = fmt.Sprintf("JS 重载失败，%d 个脚本加载失败", result.Failures)
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"status":   status,
+		"total":    result.Total,
+		"failures": result.Failures,
+		"message":  message,
+	})
 }
 
 func jsReloadStatus(c echo.Context) error {
@@ -241,6 +335,13 @@ func jsShutdown(c echo.Context) error {
 		})
 	}
 
+	if !myDice.JsReloadLock.TryLock() {
+		return c.JSON(http.StatusConflict, map[string]interface{}{
+			"status":  "busy",
+			"message": "JS 正在重载中，请稍候",
+		})
+	}
+	defer myDice.JsReloadLock.Unlock()
 	if myDice.Config.JsEnable {
 		myDice.JsShutdown()
 	}

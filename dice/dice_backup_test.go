@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,6 +97,9 @@ func TestBackupIncludesDatabaseSnapshot(t *testing.T) {
 	if err := os.MkdirAll("data", 0o755); err != nil {
 		t.Fatalf("MkdirAll(data) error = %v", err)
 	}
+	if err := os.WriteFile(filepath.Join("data", "dice.yaml"), []byte("test: true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(dice.yaml) error = %v", err)
+	}
 	mockDB, err := newMockDatabaseOperator(filepath.Join("data", "source.db"))
 	if err != nil {
 		t.Fatalf("newMockDatabaseOperator() error = %v", err)
@@ -136,5 +140,89 @@ func TestBackupIncludesDatabaseSnapshot(t *testing.T) {
 		if !found[want] {
 			t.Fatalf("backup missing %s, entries=%v", want, found)
 		}
+	}
+}
+
+func TestBackupFailsWhenRequiredConfigMissing(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("data", 0o755); err != nil {
+		t.Fatalf("MkdirAll(data) error = %v", err)
+	}
+	mockDB, err := newMockDatabaseOperator(filepath.Join("data", "source.db"))
+	if err != nil {
+		t.Fatalf("newMockDatabaseOperator() error = %v", err)
+	}
+	t.Cleanup(mockDB.Close)
+
+	dm := &DiceManager{}
+	d := &Dice{
+		BaseConfig: BaseConfig{DataDir: "data", Name: "test"},
+		DBOperator: mockDB,
+		ImSession:  &IMSession{},
+		Logger:     zap.NewNop().Sugar(),
+	}
+	d.Parent = dm
+	dm.Dice = []*Dice{d}
+
+	if _, err := dm.Backup(BackupSelectionBasic, false); err == nil {
+		t.Fatal("Backup() should fail when data/dice.yaml is missing")
+	}
+	entries, err := os.ReadDir(BackupDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s) error = %v", BackupDir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".zip") {
+			t.Fatalf("failed backup should not leave a final zip: %s", entry.Name())
+		}
+	}
+}
+
+func TestBackupIncludesTypeScriptScripts(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(filepath.Join("data", "scripts"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(scripts) error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join("data", "dice.yaml"), []byte("test: true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(dice.yaml) error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join("data", "scripts", "demo.ts"), []byte("export const a = 1;\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(demo.ts) error = %v", err)
+	}
+	mockDB, err := newMockDatabaseOperator(filepath.Join("data", "source.db"))
+	if err != nil {
+		t.Fatalf("newMockDatabaseOperator() error = %v", err)
+	}
+	t.Cleanup(mockDB.Close)
+
+	dm := &DiceManager{}
+	d := &Dice{
+		BaseConfig: BaseConfig{DataDir: "data", Name: "test"},
+		DBOperator: mockDB,
+		ImSession:  &IMSession{},
+		Logger:     zap.NewNop().Sugar(),
+	}
+	d.Parent = dm
+	dm.Dice = []*Dice{d}
+
+	path, err := dm.Backup(BackupSelectionJS, false)
+	if err != nil {
+		t.Fatalf("Backup() error = %v", err)
+	}
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatalf("zip.OpenReader() error = %v", err)
+	}
+	defer zr.Close()
+
+	found := false
+	for _, f := range zr.File {
+		if f.Name == "data/scripts/demo.ts" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("backup missing TypeScript script, entries=%v", zr.File)
 	}
 }

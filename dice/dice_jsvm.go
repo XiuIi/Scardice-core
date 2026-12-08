@@ -307,22 +307,112 @@ var sealInstMemberDescriptions = map[string]string{
 	"DeckDownload":                  "下载牌堆或其更新文件。",
 }
 
+// JS 控制台输出记录器。
+//
+// 这里有两类互不相同的记录：
+//   - 单次 WebUI 执行：只记录本次 vm.RunString 期间的输出，执行结束即取走，避免不同客户端串线。
+//   - JS 实时日志面板：PageJs 显式 start/stop，记录所有 JS 输出；缓冲区有上限，
+//     即使页面异常关闭没有 stop，也不会无限增长。
 type PrinterFunc struct {
-	d        *Dice
-	isRecord bool
-	recorder []string
+	d *Dice
+
+	mu            sync.Mutex
+	execRecorder  []string
+	recordingExec bool
+
+	liveEnabled  bool
+	liveDeadline time.Time
+	live         []string
 }
 
+const (
+	jsLiveLogLimit      = 1000
+	jsLiveLogIdleExpire = 90 * time.Second
+)
+
 func (p *PrinterFunc) doRecord(_ string, s string) {
-	if p.isRecord {
-		p.recorder = append(p.recorder, s)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.recordingExec {
+		// 执行输出随 execute 响应返回，不再写入实时日志，避免控制台重复显示。
+		p.execRecorder = append(p.execRecorder, s)
+		return
+	}
+	if p.liveEnabled {
+		if !p.liveDeadline.IsZero() && time.Now().After(p.liveDeadline) {
+			p.liveEnabled = false
+			p.live = nil
+			return
+		}
+		p.live = appendBoundedString(p.live, s, jsLiveLogLimit)
 	}
 }
 
-func (p *PrinterFunc) RecordStart() { p.recorder = []string{}; p.isRecord = true }
-func (p *PrinterFunc) RecordEnd() []string {
-	r := p.recorder
-	p.recorder = []string{}
+func appendBoundedString(buf []string, s string, limit int) []string {
+	if limit <= 0 {
+		return buf
+	}
+	if len(buf) < limit {
+		return append(buf, s)
+	}
+	copy(buf, buf[len(buf)-limit+1:])
+	buf[limit-1] = s
+	return buf
+}
+
+// BeginExecution 开始记录一次 WebUI JS 执行。
+func (p *PrinterFunc) BeginExecution() {
+	p.mu.Lock()
+	p.execRecorder = []string{}
+	p.recordingExec = true
+	p.mu.Unlock()
+}
+
+// EndExecution 结束本次执行记录并取走输出。
+func (p *PrinterFunc) EndExecution() []string {
+	p.mu.Lock()
+	r := p.execRecorder
+	p.execRecorder = nil
+	p.recordingExec = false
+	p.mu.Unlock()
+	return r
+}
+
+// StartLive 打开实时日志记录，并刷新空闲过期时间。
+func (p *PrinterFunc) StartLive() {
+	p.mu.Lock()
+	p.liveEnabled = true
+	p.liveDeadline = time.Now().Add(jsLiveLogIdleExpire)
+	p.live = nil
+	p.mu.Unlock()
+}
+
+// StopLive 关闭实时日志记录并释放缓冲。
+func (p *PrinterFunc) StopLive() {
+	p.mu.Lock()
+	p.liveEnabled = false
+	p.liveDeadline = time.Time{}
+	p.live = nil
+	p.mu.Unlock()
+}
+
+// DrainLive 取走当前实时日志。autoStart 为 true 时兼容未调用 StartLive 的旧前端。
+func (p *PrinterFunc) DrainLive(autoStart bool) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.liveEnabled {
+		if !autoStart {
+			return nil
+		}
+		p.liveEnabled = true
+	}
+	p.liveDeadline = time.Now().Add(jsLiveLogIdleExpire)
+	r := p.live
+	p.live = nil
+	if r == nil {
+		r = []string{}
+	}
 	return r
 }
 
@@ -358,7 +448,7 @@ func (d *Dice) JsInit() {
 	versionID := d.ExtLoopManager.SetLoop(loop)
 	proxy := goproxy.NewProxyHttpServer()
 
-	printer := &PrinterFunc{d, false, []string{}}
+	printer := &PrinterFunc{d: d}
 	d.JsPrinter = printer
 	reg.RegisterNativeModule("console", console.RequireWithPrinter(printer))
 	reg.RegisterNativeModule("crypto", sealcrypto.Require)
@@ -1939,13 +2029,26 @@ func (d *Dice) JsLoadScripts() int {
 
 // JsReloadResult 描述一次 JS 重载的失败情况。
 // Failures 统计扫描、依赖、解析或运行期失败的脚本数量。
+// Total 是本次成功进入脚本列表的插件数量，用于区分“部分失败”和“全部失败”。
 type JsReloadResult struct {
-	Failures int
+	Total    int `json:"total"`
+	Failures int `json:"failures"`
 }
 
 // OK 表示本次重载没有发现脚本失败。
 func (r JsReloadResult) OK() bool {
 	return r.Failures == 0
+}
+
+// Status 返回给前端的业务状态。HTTP 仍为 200，避免触发写请求重试。
+func (r JsReloadResult) Status() string {
+	if r.Failures == 0 {
+		return "success"
+	}
+	if r.Total == 0 {
+		return "failed"
+	}
+	return "partial_failure"
 }
 
 func (d *Dice) JsReload() JsReloadResult {
@@ -1967,7 +2070,8 @@ func (d *Dice) JsReload() JsReloadResult {
 	}
 
 	// Wrapper 架构：设置重载标志，避免重载期间访问无效的 CmdMap
-	d.JsReloading = true
+	d.JsReloading.Store(true)
+	defer d.JsReloading.Store(false)
 
 	// Wrapper 架构：不再需要记录快照，wrapper 保留在群组中
 	// jsClear 清空 JsExtRegistry，seal.ext.register 会复用 wrapper 并注册新的真实扩展
@@ -1977,13 +2081,17 @@ func (d *Dice) JsReload() JsReloadResult {
 	d.UpdateJsReloadProgress("config", "正在加载 JS 插件配置", 0, 0, 10, "")
 	_ = d.ConfigManager.Load()
 	result.Failures = d.JsLoadScripts()
+	result.Total = len(d.JsScriptList)
+	if result.Failures > 0 {
+		d.Logger.Warnf("JsReload: 本次重载有 %d 个脚本失败", result.Failures)
+	}
 
 	// ApplyExtDefaultSettings 会遍历扩展的 GetCmdMap() 来重建 disabledCommand。
 	// JS 扩展在重载期间通过 wrapper 暴露，而 wrapper 的 GetCmdMap() 在 JsReloading=true 时会主动返回空映射，
 	// 以避免半重载状态下读取到失效 CmdMap。原先在 JsLoadScripts() 末尾应用默认设置，会导致第三方 JS 扩展
 	// 的指令列表被错误置空，WebUI 综合设置 - 基本设置 - 扩展及扩展指令 里只能看到官方扩展命令。
 	// 因此这里改为先结束重载状态，再统一应用默认设置，让 JS wrapper 能解析到命令表。
-	d.JsReloading = false
+	d.JsReloading.Store(false)
 	d.UpdateJsReloadProgress("apply_settings", "正在应用扩展默认设置", 0, 0, 94, "")
 	d.ApplyExtDefaultSettings()
 
@@ -1995,7 +2103,11 @@ func (d *Dice) JsReload() JsReloadResult {
 	d.Save(false)
 
 	d.Logger.Infof("JsReload: 重载完成，耗时 %dms", time.Since(startTime).Milliseconds())
-	d.FinishJsReloadProgress(fmt.Sprintf("JS 重载完成，耗时 %dms", time.Since(startTime).Milliseconds()))
+	finishMessage := fmt.Sprintf("JS 重载完成，耗时 %dms", time.Since(startTime).Milliseconds())
+	if result.Failures > 0 {
+		finishMessage = fmt.Sprintf("JS 重载完成，但有 %d 个脚本失败，耗时 %dms", result.Failures, time.Since(startTime).Milliseconds())
+	}
+	d.FinishJsReloadProgress(finishMessage, result.Failures)
 	return result
 }
 

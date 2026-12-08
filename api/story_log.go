@@ -16,6 +16,15 @@ import (
 	"Scardice-core/model"
 )
 
+const maxLogPageSize = 500
+
+func clampLogPageSize(size int) int {
+	if size > maxLogPageSize {
+		return maxLogPageSize
+	}
+	return size
+}
+
 func storyGetInfo(c echo.Context) error {
 	if !doAuth(c) {
 		return c.JSON(http.StatusForbidden, nil)
@@ -56,6 +65,8 @@ func storyGetLogPage(c echo.Context) error {
 	}
 	if v.PageSize <= 0 {
 		v.PageSize = 20
+	} else {
+		v.PageSize = clampLogPageSize(v.PageSize)
 	}
 
 	total, page, err := service.LogGetLogPage(myDice.DBOperator, &v)
@@ -100,6 +111,8 @@ func storyGetItemPage(c echo.Context) error {
 	}
 	if v.PageSize <= 0 {
 		v.PageSize = 10
+	} else {
+		v.PageSize = clampLogPageSize(v.PageSize)
 	}
 
 	lines, err := service.LogGetLinePage(myDice.DBOperator, &v)
@@ -133,15 +146,21 @@ func storyDelLog(c echo.Context) error {
 	}
 	// 正在记录的当前日志不能直接删：群的 LogCurID/LogCurName/LogOn 仍指向它，
 	// 重启或下一条消息会按名字重建，表面删除、实际又回来。先让用户 .log off。
+	deleteLog := func() error { return service.LogDelete(myDice.DBOperator, groupID, name) }
+	var err error
+	deletedInGroup := false
 	if myDice.ImSession != nil && myDice.ImSession.ServiceAtNew != nil {
 		if group, ok := myDice.ImSession.ServiceAtNew.Load(groupID); ok && group != nil {
-			state := group.GetLogState()
-			if state.On && state.Name == name {
+			deletedInGroup = true
+			err = group.DeleteLogIfInactive(name, deleteLog)
+			if errors.Is(err, dice.ErrLogIsRecording) {
 				return Error(&c, "该日志正在记录中，请先在群里发送 .log off 关闭记录后再删除", Response{})
 			}
 		}
 	}
-	err := service.LogDelete(myDice.DBOperator, groupID, name)
+	if !deletedInGroup {
+		err = deleteLog()
+	}
 	if err != nil {
 		if errors.Is(err, service.ErrLogNotFound) {
 			return c.JSON(http.StatusNotFound, false)

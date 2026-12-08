@@ -72,6 +72,8 @@ type Message struct {
 	MentionedInfo map[string]string `json:"-" yaml:"-"`
 	// Note(Szzrain): 这里是消息段，为了支持多种消息类型，目前只有 Milky 支持，其他平台也应该尽快迁移支持，并使用 Session.ExecuteNew 方法
 	Segment []message.IMessageElement `jsbind:"segment" json:"-" yaml:"-"`
+	// MessageSplitLen 是 WebUI 指令测试使用的分段长度；nil 表示沿用平台默认值，0 表示不分段。
+	MessageSplitLen *int `json:"-" yaml:"-"`
 }
 
 // GroupPlayerInfo 这是一个YamlWrapper，没有实际作用
@@ -1328,6 +1330,24 @@ func (g *GroupInfo) GetLogState() GroupLogState {
 	}
 }
 
+// ErrLogIsRecording 表示目标日志正在记录，不能直接删除。
+var ErrLogIsRecording = errors.New("log is recording")
+
+// DeleteLogIfInactive 在 logWriteMu 写锁内复查日志状态并执行删除，
+// 避免“检查时已关闭、删除时又被 .log on 打开”的竞态。
+func (g *GroupInfo) DeleteLogIfInactive(name string, deleteFn func() error) error {
+	if g == nil || deleteFn == nil {
+		return errors.New("invalid log delete target")
+	}
+	g.logWriteMu.Lock()
+	defer g.logWriteMu.Unlock()
+	state := g.GetLogState()
+	if state.On && state.Name == name {
+		return ErrLogIsRecording
+	}
+	return deleteFn()
+}
+
 // withLogStateRead 在持有“补录写入/日志切换”读锁时执行 fn；只有日志仍是
 // 同一本且开启才执行。它持的是 logWriteMu，不是 logStateMu：fn 里的
 // LogAppend 可能走 healLogAppendByID，而 heal 会调用 SetLogState
@@ -1992,6 +2012,7 @@ type MsgContext struct {
 	DelegateText    string      `jsbind:"delegateText"`  // 代骰附加文本
 	AliasPrefixText string      `json:"aliasPrefixText"` // 快捷指令回复前缀文本
 	CommandReplied  bool        `json:"-"`               // 当前命令是否已通过统一回复路径发出消息
+	messageSplitLen *int        // WebUI 指令测试指定的分段长度，nil=平台默认
 
 	// officialQQNameCardLine 是本条发送中仅用于展示的名片前缀，日志等记录场景需要将其去掉。
 	officialQQNameCardLine string
@@ -2174,6 +2195,7 @@ func (s *IMSession) Execute(ep *EndPointInfo, msg *Message, runInSync bool) {
 	mctx.IsPrivate = mctx.MessageType == "private"
 	mctx.Session = s
 	mctx.EndPoint = ep
+	mctx.messageSplitLen = msg.MessageSplitLen
 	log := d.Logger
 
 	// 处理命令
@@ -2561,6 +2583,7 @@ func (s *IMSession) ExecuteNew(ep *EndPointInfo, msg *Message) {
 	mctx.IsPrivate = mctx.MessageType == "private"
 	mctx.Session = s
 	mctx.EndPoint = ep
+	mctx.messageSplitLen = msg.MessageSplitLen
 	log := d.Logger
 
 	// 处理消息段，如果 2.0 要完全抛弃依赖 Message.Message 的字符串解析，把这里删掉

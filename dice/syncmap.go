@@ -42,6 +42,9 @@ func (m *SyncMap[K, V]) Range(f func(key K, value V) bool) {
 
 func (m *SyncMap[K, V]) Store(key K, value V) { m.m.Store(key, value) }
 
+// Clear 原地清空，避免复制包含锁的 SyncMap。
+func (m *SyncMap[K, V]) Clear() { m.m.Clear() }
+
 func (m *SyncMap[K, V]) Len() int {
 	// TOOD: 性能优化
 	times := 0

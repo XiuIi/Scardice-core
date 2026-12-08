@@ -30,6 +30,24 @@ type VersionInfo struct {
 // MaxTrayTooltipPrefixLength 自定义托盘提示前缀的最大字符数。
 const MaxTrayTooltipPrefixLength = 10
 
+const (
+	// defaultUIPasswordIterations 旧配置未记录迭代次数时使用的兼容值。
+	defaultUIPasswordIterations = 1000
+	// maxUIPasswordIterations 允许客户端声明的迭代次数上限，防止异常配置拖慢登录。
+	maxUIPasswordIterations = 1_000_000
+)
+
+// NormalizeUIPasswordIterations 把客户端声明的 PBKDF2 迭代次数限制在安全区间。
+func NormalizeUIPasswordIterations(n int) int {
+	if n < defaultUIPasswordIterations {
+		return defaultUIPasswordIterations
+	}
+	if n > maxUIPasswordIterations {
+		return maxUIPasswordIterations
+	}
+	return n
+}
+
 type GroupNameCacheItem struct {
 	Name string
 	time int64
@@ -54,10 +72,11 @@ type DiceManager struct { //nolint:revive
 	NamesInfo        map[string]map[string][]string
 	namesLoadWG      sync.WaitGroup
 
-	UIPasswordHash string
-	UIPasswordSalt string
-	AccessTokens   SyncMap[string, bool]
-	IsReady        bool
+	UIPasswordHash       string
+	UIPasswordSalt       string
+	UIPasswordIterations int
+	AccessTokens         SyncMap[string, bool]
+	IsReady              bool
 
 	// DeckAI 是 AI 牌堆转换的全局管理器，数据目录为 data/deck_ai。
 	DeckAI *DeckAIManager `yaml:"-" json:"-"`
@@ -91,6 +110,7 @@ type DiceManager struct { //nolint:revive
 
 	UpdateRequestChan      chan *Dice
 	UpdateDownloadedChan   chan string
+	UpdateConfirmChan      chan bool // 备份完成后由调用方确认是否继续应用更新
 	RebootRequestChan      chan int
 	UpdateCheckRequestChan chan int
 
@@ -115,9 +135,10 @@ type Configs struct { //nolint:revive
 	WebUIAddress      string       `yaml:"webUIAddress"`
 	HelpDocEngineType int          `yaml:"helpDocEngineType"`
 
-	UIPasswordSalt string   `yaml:"UIPasswordFrontendSalt"`
-	UIPasswordHash string   `yaml:"uiPasswordHash"`
-	AccessTokens   []string `yaml:"accessTokens"` //nolint:gosec
+	UIPasswordSalt       string   `yaml:"UIPasswordFrontendSalt"`
+	UIPasswordHash       string   `yaml:"uiPasswordHash"`
+	UIPasswordIterations int      `yaml:"uiPasswordIterations"`
+	AccessTokens         []string `yaml:"accessTokens"` //nolint:gosec
 
 	AutoBackupEnable    bool   `yaml:"autoBackupEnable"`
 	AutoBackupTime      string `yaml:"autoBackupTime"`
@@ -200,6 +221,9 @@ func (dm *DiceManager) LoadDice() (bool, error) {
 	dm.Cron.Start()
 
 	dm.AccessTokens = SyncMap[string, bool]{}
+	if dm.UIPasswordIterations <= 0 {
+		dm.UIPasswordIterations = defaultUIPasswordIterations
+	}
 	if dm.UIPasswordSalt == "" {
 		// 旧版本升级，或新用户
 		dm.UIPasswordSalt = RandStringBytesMaskImprSrcSB2(32)
@@ -239,6 +263,7 @@ func (dm *DiceManager) LoadDice() (bool, error) {
 	dm.HelpDocEngineType = dc.HelpDocEngineType
 	dm.UIPasswordHash = dc.UIPasswordHash
 	dm.UIPasswordSalt = dc.UIPasswordSalt
+	dm.UIPasswordIterations = NormalizeUIPasswordIterations(dc.UIPasswordIterations)
 
 	dm.AutoBackupTime = dc.AutoBackupTime
 	dm.AutoBackupEnable = dc.AutoBackupEnable
@@ -257,7 +282,9 @@ func (dm *DiceManager) LoadDice() (bool, error) {
 	dm.BackupCleanCron = dc.BackupClean.Cron
 
 	for _, i := range dc.AccessTokens {
-		dm.AccessTokens.Store(i, true)
+		if UITokenValid(i) {
+			dm.AccessTokens.Store(i, true)
+		}
 	}
 
 	for _, i := range dc.DiceConfigs {
@@ -279,6 +306,7 @@ func (dm *DiceManager) Save() {
 	dc.HelpDocEngineType = dm.HelpDocEngineType
 	dc.UIPasswordSalt = dm.UIPasswordSalt
 	dc.UIPasswordHash = dm.UIPasswordHash
+	dc.UIPasswordIterations = dm.UIPasswordIterations
 	dc.AccessTokens = []string{}
 	dc.AutoBackupTime = dm.AutoBackupTime
 	dc.AutoBackupEnable = dm.AutoBackupEnable
@@ -292,7 +320,9 @@ func (dm *DiceManager) Save() {
 	dc.ConfigVersion = 9914
 
 	dm.AccessTokens.Range(func(k string, v bool) bool {
-		dc.AccessTokens = append(dc.AccessTokens, k)
+		if UITokenValid(k) {
+			dc.AccessTokens = append(dc.AccessTokens, k)
+		}
 		return true
 	})
 
@@ -302,7 +332,7 @@ func (dm *DiceManager) Save() {
 
 	data, err := yaml.Marshal(dc) //nolint:gosec
 	if err == nil {
-		err = utils.AtomicWriteFile("./data/dice.yaml", data, 0644)
+		err = utils.AtomicWriteFile("./data/dice.yaml", data, 0600)
 	}
 	if err != nil && len(dm.Dice) > 0 && dm.Dice[0].Logger != nil {
 		dm.Dice[0].Logger.Errorf("保存 dice.yaml 失败: %v", err)
@@ -351,6 +381,7 @@ func (dm *DiceManager) InitDice(writer *logger.UIWriter) {
 	dm.RebootRequestChan = make(chan int, 1)
 	dm.UpdateCheckRequestChan = make(chan int, 1)
 	dm.UpdateDownloadedChan = make(chan string, 1)
+	dm.UpdateConfirmChan = make(chan bool, 1)
 
 	dm.LoadNamesAsync()
 

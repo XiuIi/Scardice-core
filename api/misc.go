@@ -40,16 +40,21 @@ func upgrade(c echo.Context) error {
 				myDice.Save(true)
 				bakFn, bakErr := myDice.Parent.Backup(dice.BackupSelectionAll, false)
 				if bakErr != nil {
-					myDice.Logger.Errorf("升级前备份失败，跳过备份复制: %v", bakErr)
-				} else {
-					tmpParent := os.TempDir()
-					tmpPath := path.Join(tmpParent, bakFn)
-					_ = os.MkdirAll(filepath.Join(tmpParent, "backups"), 0o755)
-					myDice.Logger.Infof("将备份文件复制到此路径: %s", tmpPath)
-					_ = cp.Copy(bakFn, tmpPath)
+					dm.UpdateConfirmChan <- false
+					myDice.Logger.Errorf("升级前备份失败，已取消升级: %v", bakErr)
+					return c.JSON(200, map[string]interface{}{
+						"text": "升级前备份失败，已取消升级，原因: " + bakErr.Error(),
+					})
+				}
+				tmpParent := os.TempDir()
+				tmpPath := path.Join(tmpParent, bakFn)
+				_ = os.MkdirAll(filepath.Join(tmpParent, "backups"), 0o755)
+				myDice.Logger.Infof("将备份文件复制到此路径: %s", tmpPath)
+				if copyErr := cp.Copy(bakFn, tmpPath); copyErr != nil {
+					myDice.Logger.Warnf("备份文件复制到临时目录失败（原备份仍在）: %v", copyErr)
 				}
 
-				dm.UpdateRequestChan <- myDice
+				dm.UpdateConfirmChan <- true
 				return c.JSON(200, map[string]interface{}{
 					"text": "准备开始升级，服务即将离线",
 				})

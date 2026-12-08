@@ -2,12 +2,12 @@ package api
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/alexmullins/zip"
 	"github.com/labstack/echo/v4"
@@ -15,7 +15,10 @@ import (
 	"Scardice-core/dice"
 )
 
-const filePreviewContentSecurityPolicy = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+const (
+	filePreviewContentSecurityPolicy = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+	authErrorHeader                  = "X-Auth-Error"
+)
 
 type Response map[string]interface{}
 
@@ -30,18 +33,22 @@ func Error(c *echo.Context, errMsg string, res Response) error {
 	return (*c).JSON(http.StatusOK, res)
 }
 
-func Int64ToBytes(i int64) []byte {
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, uint64(i))
-	return buf
-}
-
 func doAuth(c echo.Context) bool {
 	token := c.Request().Header.Get("token") //nolint:canonicalheader // private header
 	if token == "" {
 		token = c.QueryParam("token")
 	}
-	return myDice.Parent.AccessTokens.Exists(token)
+	if token == "" || !myDice.Parent.AccessTokens.Exists(token) {
+		c.Response().Header().Set(authErrorHeader, "1")
+		return false
+	}
+	// 新 Token 带 ":<过期时间>"；测试/兼容场景下仍允许直接写入的简单 Token。
+	if strings.Contains(token, ":") && !dice.UITokenValid(token) {
+		myDice.Parent.AccessTokens.Delete(token)
+		c.Response().Header().Set(authErrorHeader, "1")
+		return false
+	}
+	return true
 }
 
 func GetHexData(c echo.Context, method string, name string) (value []byte, finished bool) {

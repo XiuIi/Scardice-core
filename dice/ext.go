@@ -279,7 +279,7 @@ func (i *ExtInfo) GetCmdMap() CmdMapCls {
 	// 重载期间，wrapper 的真实扩展可能还未注册，返回空 CmdMap
 	// 注意：如果 i.dice 为 nil（理论上不应发生），会走到 GetRealExt()
 	// GetRealExt() 内部已处理 dice==nil 的情况，会返回 nil，最终返回空 CmdMap
-	if i.IsWrapper && i.dice != nil && i.dice.JsReloading {
+	if i.IsWrapper && i.dice != nil && i.dice.JsReloading.Load() {
 		return CmdMapCls{}
 	}
 	ext := i.GetRealExt()

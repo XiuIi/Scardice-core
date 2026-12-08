@@ -76,6 +76,12 @@ func getNewsMd5(news []byte) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	// minify 只压缩空白，不做安全净化；新闻来自外部服务器，必须在返回 UI 前过白名单。
+	safeHTML, err := sanitizeNewsHTML(string(miniH))
+	if err != nil {
+		return "", "", err
+	}
+	miniH = []byte(safeHTML)
 
 	mark := md5.New() //nolint:gosec
 	mark.Write(miniH)

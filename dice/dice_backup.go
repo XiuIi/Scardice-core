@@ -190,12 +190,30 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		return err == nil && stat.IsDir()
 	}
 
+	recordBackupErr := func(err error) {
+		if err == nil || os.IsNotExist(err) {
+			return
+		}
+		if criticalErr == nil {
+			criticalErr = err
+		}
+	}
+	walk := func(root string, fn filepath.WalkFunc) {
+		recordBackupErr(filepath.Walk(root, fn))
+	}
+	walkDir := func(root string, fn fs.WalkDirFunc) {
+		recordBackupErr(filepath.WalkDir(root, fn))
+	}
+
 	stageLabel := "正在备份基础配置"
-	backup := func(d *Dice, fn string, zipName ...string) {
+	backupFile := func(d *Dice, fn string, required bool, zipName ...string) {
 		file, err := os.Open(fn)
 		if err != nil {
 			// session.token 不存在是正常情况，静默跳过，不要写入空条目
 			if !strings.Contains(fn, "session.token") {
+				if required {
+					recordBackupErr(fmt.Errorf("备份文件失败: %s: %w", fn, err))
+				}
 				if d != nil {
 					d.Logger.Errorf("备份文件失败: %s, 原因: %s", fn, err.Error())
 				} else {
@@ -215,6 +233,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		h := &zip.FileHeader{Name: headerName, Method: zip.Deflate, Flags: 0x800}
 		fileWriter, err := writer.CreateHeader(h)
 		if err != nil {
+			recordBackupErr(fmt.Errorf("写入备份条目失败: %s: %w", fn, err))
 			if d != nil {
 				d.Logger.Errorf("备份文件失败: %s, 原因: %s", fn, err.Error())
 			} else {
@@ -224,39 +243,53 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		}
 
 		written, err := io.Copy(fileWriter, file)
-		copiedFiles++
-		copiedBytes += written
-		dm.UpdateBackupProgress("packing", stageLabel, "", copiedFiles, copiedBytes)
 		if err != nil {
+			recordBackupErr(fmt.Errorf("复制备份文件失败: %s: %w", fn, err))
 			if d != nil {
 				d.Logger.Errorf("备份文件失败: %s, 原因: %s", fn, err.Error())
 			} else {
 				logger.Errorf("备份文件失败: %s, 原因: %s", fn, err.Error())
 			}
+			return
 		}
+		copiedFiles++
+		copiedBytes += written
+		dm.UpdateBackupProgress("packing", stageLabel, "", copiedFiles, copiedBytes)
+	}
+	// backup 用于可选文件：打不开时只记日志，不使整份备份失败。
+	backup := func(d *Dice, fn string, zipName ...string) {
+		backupFile(d, fn, false, zipName...)
 	}
 
 	backupDir := func(path string, info fs.FileInfo, err error) error {
-		if err != nil || info == nil {
+		if err != nil {
+			recordBackupErr(err)
+			return nil
+		}
+		if info == nil {
 			return nil
 		}
 		if !info.IsDir() {
-			backup(nil, path)
+			backupFile(nil, path, true)
 		}
 		return nil
 	}
 
-	backup(nil, "data/dice.yaml")
+	backupFile(nil, "data/dice.yaml", true)
 
 	if sel&BackupSelectionDecks != 0 {
 		cfgGlb.Decks = true
 		stageLabel = "正在备份牌堆"
-		_ = filepath.Walk("data/decks", func(path string, info fs.FileInfo, err error) error {
-			if err != nil || info == nil {
+		walk("data/decks", func(path string, info fs.FileInfo, err error) error {
+			if err != nil {
+				recordBackupErr(err)
+				return nil
+			}
+			if info == nil {
 				return nil
 			}
 			if !info.IsDir() {
-				backup(nil, path)
+				backupFile(nil, path, true)
 				return nil
 			}
 			base := filepath.Base(path)
@@ -276,7 +309,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		} else {
 			cfgGlb.HelpDoc = true
 			stageLabel = "正在备份帮助文档"
-			_ = filepath.Walk("data/helpdoc", backupDir)
+			walk("data/helpdoc", backupDir)
 		}
 	}
 
@@ -286,7 +319,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		} else {
 			cfgGlb.Censor = true
 			stageLabel = "正在备份敏感词库"
-			_ = filepath.Walk("data/censor", backupDir)
+			walk("data/censor", backupDir)
 		}
 	}
 
@@ -296,7 +329,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		} else {
 			cfgGlb.Names = true
 			stageLabel = "正在备份人名信息"
-			_ = filepath.Walk("data/names", backupDir)
+			walk("data/names", backupDir)
 		}
 	}
 
@@ -306,7 +339,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		} else {
 			cfgGlb.Images = true
 			stageLabel = "正在备份图片"
-			_ = filepath.Walk("data/images", backupDir)
+			walk("data/images", backupDir)
 		}
 	}
 
@@ -345,7 +378,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 				_ = os.Remove(absTmpPath)
 				return
 			}
-			backup(d, absTmpPath, filepath.Join(dataDir, dbName))
+			backupFile(d, absTmpPath, true, filepath.Join(dataDir, dbName))
 			_ = os.Remove(absTmpPath)
 		}
 		backupDB("data.db", d.DBOperator.GetDataDB(constant.WRITE))
@@ -358,9 +391,13 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 		backup(d, filepath.Join(dataDir, "configs/text-template.yaml"))
 
 		stageLabel = "正在备份自定义回复"
-		_ = filepath.WalkDir(filepath.Join(dataDir, "extensions/reply"), func(path string, info fs.DirEntry, err error) error {
+		walkDir(filepath.Join(dataDir, "extensions/reply"), func(path string, info fs.DirEntry, err error) error {
 			// NOTE(Xiangze Li): copied from dice.ReplyReload. Should extract as function, but I'm lazy
-			if err != nil || info == nil {
+			if err != nil {
+				recordBackupErr(err)
+				return nil
+			}
+			if info == nil {
 				return nil
 			}
 			if info.IsDir() {
@@ -375,7 +412,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 
 			ext := filepath.Ext(path)
 			if ext == ".yaml" || ext == "" {
-				backup(d, path)
+				backupFile(d, path, true)
 			}
 			return nil
 		})
@@ -400,8 +437,12 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 
 		if withJS {
 			stageLabel = "正在备份 JS 插件"
-			_ = filepath.WalkDir(filepath.Join(dataDir, "scripts"), func(path string, info fs.DirEntry, err error) error {
-				if err != nil || info == nil {
+			walkDir(filepath.Join(dataDir, "scripts"), func(path string, info fs.DirEntry, err error) error {
+				if err != nil {
+					recordBackupErr(err)
+					return nil
+				}
+				if info == nil {
 					return nil
 				}
 				if info.IsDir() {
@@ -410,14 +451,18 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 					}
 					return nil
 				}
-				if filepath.Ext(info.Name()) == ".js" {
-					backup(d, path)
+				if isScriptFile(info.Name()) {
+					backupFile(d, path, true)
 				}
 				return nil
 			})
 			extDataDir := filepath.Join(dataDir, "extensions")
-			_ = filepath.WalkDir(extDataDir, func(path string, info fs.DirEntry, err error) error {
-				if err != nil || info == nil {
+			walkDir(extDataDir, func(path string, info fs.DirEntry, err error) error {
+				if err != nil {
+					recordBackupErr(err)
+					return nil
+				}
+				if info == nil {
 					return nil
 				}
 				if info.IsDir() {
@@ -428,7 +473,7 @@ func (dm *DiceManager) Backup(sel BackupSelection, fromAuto bool) (string, error
 					}
 					return nil
 				}
-				backup(d, path)
+				backupFile(d, path, true)
 				return nil
 			})
 		}

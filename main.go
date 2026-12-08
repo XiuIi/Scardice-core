@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1029,8 +1031,23 @@ func uiServe(dm *dice.DiceManager, hideUI bool, useBuiltin bool) {
 	e.Use(logger.EchoLogMiddleware())
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		Skipper:      middleware.DefaultSkipper,
-		AllowHeaders: []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, "token"},
-		AllowOrigins: []string{"*"},
+		AllowHeaders: []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, echo.HeaderAuthorization, "token"},
+		ExposeHeaders: []string{
+			"X-Auth-Error",
+		},
+		AllowOriginFunc: func(origin string) (bool, error) {
+			// 生产 UI 与 API 同源，不需要 CORS；这里只放行本机开发端口。
+			u, err := url.Parse(origin)
+			if err != nil {
+				return false, nil
+			}
+			host := strings.Trim(u.Hostname(), "[]")
+			if strings.EqualFold(host, "localhost") {
+				return true, nil
+			}
+			ip := net.ParseIP(host)
+			return ip != nil && ip.IsLoopback(), nil
+		},
 		AllowMethods: []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPatch, http.MethodPost, http.MethodDelete},
 	}))
 
@@ -1042,8 +1059,8 @@ func uiServe(dm *dice.DiceManager, hideUI bool, useBuiltin bool) {
 		XSSProtection:         "1; mode=block",
 		ContentTypeNosniff:    "nosniff",
 		HSTSMaxAge:            3600,
-		ContentSecurityPolicy: "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob: *; media-src 'self' data: blob: *; style-src  'self' 'unsafe-inline' *; frame-src 'self' *;",
-		// XFrameOptions:         "ALLOW-FROM https://captcha.go-cqhttp.org/",
+		ContentSecurityPolicy: "default-src 'self'; script-src 'self'; img-src 'self' data: blob: *; media-src 'self' data: blob: *; style-src 'self' 'unsafe-inline' *; frame-src 'self' *; frame-ancestors 'self'; base-uri 'self'; object-src 'none';",
+		XFrameOptions:         "SAMEORIGIN",
 	}))
 	// X-Content-Type-Options: nosniff
 

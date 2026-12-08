@@ -89,19 +89,41 @@ func UpdateCheckRequestListen(dm *dice.DiceManager) {
 }
 
 func UpdateRequestListen(dm *dice.DiceManager) {
-	curDice := <-dm.UpdateRequestChan
-	log := curDice.Logger
-	updatePackFn, err := downloadUpdate(dm, log)
-	if err == nil {
+	for {
+		curDice := <-dm.UpdateRequestChan
+		log := curDice.Logger
+		// 丢弃上一次取消/超时后迟到的确认，避免影响本次升级。
+		select {
+		case <-dm.UpdateConfirmChan:
+		default:
+		}
+		updatePackFn, err := downloadUpdate(dm, log)
+		if err != nil {
+			dm.UpdateDownloadedChan <- err.Error()
+			continue
+		}
+
 		dm.UpdateDownloadedChan <- ""
+		log.Info("升级包下载完成，等待升级前备份确认")
+		select {
+		case ok := <-dm.UpdateConfirmChan:
+			if !ok {
+				log.Warn("升级前备份失败，已取消本次升级")
+				_ = os.Remove(updatePackFn)
+				continue
+			}
+		case <-time.After(30 * time.Minute):
+			log.Warn("等待升级确认超时，已取消本次升级")
+			_ = os.Remove(updatePackFn)
+			continue
+		}
+
 		time.Sleep(2 * time.Second)
 		log.Info("进行升级准备工作")
 
 		dm.UpdateScardiceByFile(updatePackFn)
 		// 旧版本行为: 将新升级包里的主程序复制到当前目录，命名为 auto_update.exe 或 auto_update
 		// 然后重启主程序
-	} else {
-		dm.UpdateDownloadedChan <- err.Error()
 	}
 }
 

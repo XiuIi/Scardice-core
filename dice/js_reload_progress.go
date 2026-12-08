@@ -18,6 +18,7 @@ type JsReloadProgress struct {
 	UpdatedAt  int64  `json:"updatedAt,omitempty"`
 	FinishedAt int64  `json:"finishedAt,omitempty"`
 	Error      string `json:"error,omitempty"`
+	Failures   int    `json:"failures,omitempty"`
 }
 
 type JsReloadProgressTracker struct {
@@ -66,7 +67,7 @@ func (d *Dice) UpdateJsReloadProgress(stage string, message string, current int,
 	tracker.progress = progress
 }
 
-func (d *Dice) FinishJsReloadProgress(message string) {
+func (d *Dice) FinishJsReloadProgress(message string, failures ...int) {
 	tracker := d.jsReloadProgressTracker()
 	now := time.Now().UnixMilli()
 	tracker.mu.Lock()
@@ -84,6 +85,10 @@ func (d *Dice) FinishJsReloadProgress(message string) {
 	progress.UpdatedAt = now
 	progress.FinishedAt = now
 	progress.Error = ""
+	progress.Failures = 0
+	if len(failures) > 0 && failures[0] > 0 {
+		progress.Failures = failures[0]
+	}
 	tracker.progress = progress
 }
 

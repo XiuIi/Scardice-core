@@ -98,3 +98,22 @@ func TestJsLoadScriptsHandlesUnversionedSatisfiedDependency(t *testing.T) {
 		}
 	}
 }
+
+func TestJsReloadResultStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		result JsReloadResult
+		want   string
+	}{
+		{name: "success", result: JsReloadResult{Total: 3, Failures: 0}, want: "success"},
+		{name: "partial", result: JsReloadResult{Total: 3, Failures: 1}, want: "partial_failure"},
+		{name: "failed", result: JsReloadResult{Total: 0, Failures: 2}, want: "failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.result.Status(); got != tc.want {
+				t.Fatalf("Status() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

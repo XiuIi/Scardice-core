@@ -305,7 +305,7 @@ type Dice struct {
 	/* Wrapper 架构 */
 	JsExtRegistry *SyncMap[string, *ExtInfo] `json:"-" yaml:"-"` // JS 扩展真实 ExtInfo 注册表
 	ExtUpdateTime int64                      `json:"-" yaml:"-"` // 扩展变更时间戳，用于触发群组延迟更新
-	JsReloading   bool                       `json:"-" yaml:"-"` // JS 扩展正在重载中
+	JsReloading   atomic.Bool                `json:"-" yaml:"-"` // JS 扩展正在重载中
 	// 记录当前运行中的 VM 是否实际暴露了 seal.inst。不能只看 AdvancedConfig，
 	// 因为脚本本身就可以通过 seal.inst 改写这份配置，但那不会立刻改变已经构建完成的 VM。
 	JsSealInstExposed bool           `json:"-" yaml:"-"`
@@ -348,18 +348,19 @@ func (d *Dice) StartStartupJsLoad() {
 		return
 	}
 	d.startupJsLoadWG.Add(1)
-	d.JsReloading = true
+	d.JsReloading.Store(true)
 	d.JsReloadLock.Lock()
 	go func() {
 		defer d.JsReloadLock.Unlock()
 		defer d.startupJsLoadWG.Done()
+		defer d.JsReloading.Store(false)
 		d.Logger.Info("JS 扩展脚本开始异步加载")
 		d.BeginJsReloadProgress("开始异步加载 JS 扩展脚本")
 		d.JsBuiltinDigestSet = make(map[string]bool)
 		d.JsLoadScripts()
 		// 需要在退出 JsReloading 状态后再应用默认扩展设置，
 		// 否则 JS wrapper 的 GetCmdMap() 会在重载保护下返回空映射，导致第三方 JS 扩展的指令列表丢失。
-		d.JsReloading = false
+		d.JsReloading.Store(false)
 		d.UpdateJsReloadProgress("apply_settings", "正在应用扩展默认设置", 0, 0, 94, "")
 		d.ApplyExtDefaultSettings()
 		d.FinishJsReloadProgress("JS 扩展脚本异步加载完成")

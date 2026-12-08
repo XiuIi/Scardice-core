@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +10,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -24,7 +24,10 @@ import (
 	"Scardice-core/logger"
 )
 
-const CodeAlreadyExists = 602
+const (
+	CodeAlreadyExists = 602
+	uiTokenTTL        = 7 * 24 * time.Hour
+)
 
 var startTime = time.Now().Unix()
 
@@ -243,8 +246,9 @@ func forceStop(c echo.Context) error {
 }
 
 func doSignInGetSalt(c echo.Context) error {
-	return c.JSON(http.StatusOK, map[string]string{
-		"salt": myDice.Parent.UIPasswordSalt,
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"salt":       myDice.Parent.UIPasswordSalt,
+		"iterations": dice.NormalizeUIPasswordIterations(myDice.Parent.UIPasswordIterations),
 	})
 }
 
@@ -285,6 +289,25 @@ func isPublicServeAddress(address string) bool {
 	return !ip.IsLoopback()
 }
 
+// isLoopbackRemoteAddr 判断请求是否来自本机。公网监听且未设置密码时，
+// 只允许本机先登录并设置密码，避免任何远程访问者直接拿到管理 Token。
+func isLoopbackRemoteAddr(c echo.Context) bool {
+	remoteAddr := strings.TrimSpace(c.Request().RemoteAddr)
+	if remoteAddr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func doSignIn(c echo.Context) error {
 	v := struct {
 		Password string `json:"password"` //nolint:gosec
@@ -296,9 +319,13 @@ func doSignIn(c echo.Context) error {
 	}
 
 	generateToken := func() error {
-		now := time.Now().Unix()
-		head := hex.EncodeToString(Int64ToBytes(now))
-		token := dice.RandStringBytesMaskImprSrcSB2(64) + ":" + head
+		token, err := dice.GenerateUIToken(uiTokenTTL)
+		if err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]interface{}{
+				"result": false,
+				"err":    "生成登录凭证失败",
+			})
+		}
 
 		myDice.Parent.AccessTokens.Store(token, true)
 		myDice.LastUpdatedTime = time.Now().Unix()
@@ -309,6 +336,12 @@ func doSignIn(c echo.Context) error {
 	}
 
 	if myDice.Parent.UIPasswordHash == "" {
+		if isPublicServeAddress(myDice.Parent.ServeAddress) && !isLoopbackRemoteAddr(c) {
+			return c.JSON(http.StatusForbidden, map[string]interface{}{
+				"result": false,
+				"err":    "公网监听且未设置 UI 密码，请先从本机登录并设置密码",
+			})
+		}
 		return generateToken()
 	}
 
@@ -396,6 +429,7 @@ func logStream(c echo.Context) error {
 }
 
 var (
+	execRateMu          sync.Mutex
 	lastPrivateExecTime int64
 	lastGroupExecTime   int64
 )
@@ -406,9 +440,10 @@ func DiceExec(c echo.Context) error {
 	}
 
 	v := struct {
-		ID          string `form:"id"          json:"id"`
-		Message     string `form:"message"`
-		MessageType string `form:"messageType"`
+		ID              string `form:"id"              json:"id"`
+		Message         string `form:"message"`
+		MessageType     string `form:"messageType"`
+		MessageSplitLen *int   `json:"messageSplitLen"`
 	}{}
 	err := c.Bind(&v)
 	if err != nil {
@@ -422,12 +457,14 @@ func DiceExec(c echo.Context) error {
 		timeNeed = 80
 	}
 
-	now := time.Now().UnixMilli()
 	userID := "UI:1001"
 	messageType := "private"
 	groupID := ""
 	groupName := ""
 	groupRole := ""
+
+	execRateMu.Lock()
+	now := time.Now().UnixMilli()
 	if v.MessageType == "group" {
 		userID = "UI:1002"
 		messageType = "group"
@@ -435,15 +472,18 @@ func DiceExec(c echo.Context) error {
 		groupName = "UI-Group 2001"
 		groupRole = "owner"
 		if now-lastGroupExecTime < timeNeed {
+			execRateMu.Unlock()
 			return c.JSON(400, "过于频繁")
 		}
 		lastGroupExecTime = now
 	} else {
 		if now-lastPrivateExecTime < timeNeed {
+			execRateMu.Unlock()
 			return c.JSON(400, "过于频繁")
 		}
 		lastPrivateExecTime = now
 	}
+	execRateMu.Unlock()
 
 	msg := &dice.Message{
 		MessageType: messageType,
@@ -457,8 +497,30 @@ func DiceExec(c echo.Context) error {
 		GroupID:   groupID,
 		GroupName: groupName,
 	}
+	splitLen := 300
+	if v.MessageSplitLen != nil {
+		splitLen = *v.MessageSplitLen
+		if splitLen < 0 {
+			splitLen = 0
+		}
+	}
+	msg.MessageSplitLen = &splitLen
 	myDice.ImSession.Execute(myDice.UIEndpoint, msg, false)
 	return c.JSON(200, "ok")
+}
+
+func DiceExecSplitOptions(c echo.Context) error {
+	if !doAuth(c) {
+		return c.JSON(http.StatusForbidden, nil)
+	}
+	return c.JSON(http.StatusOK, map[string]interface{}{
+		"defaultKey": "qq",
+		"options": []map[string]interface{}{
+			{"key": "short", "label": "短分段 300", "messageSplitLen": 300},
+			{"key": "qq", "label": "QQ 分段 2000", "messageSplitLen": 2000},
+			{"key": "unlimited", "label": "无限", "messageSplitLen": 0},
+		},
+	})
 }
 
 func DiceRecentMessage(c echo.Context) error {
@@ -466,10 +528,7 @@ func DiceRecentMessage(c echo.Context) error {
 		return c.JSON(http.StatusForbidden, nil)
 	}
 	pa := myDice.UIEndpoint.Adapter.(*dice.PlatformAdapterHTTP)
-	defer func() {
-		pa.RecentMessage = []dice.HTTPSimpleMessage{}
-	}()
-	return c.JSON(200, pa.RecentMessage)
+	return c.JSON(200, pa.DrainRecentMessages())
 }
 
 func DiceAllCommand(c echo.Context) error {
@@ -769,6 +828,7 @@ func Bind(e *echo.Echo, _myDice *dice.DiceManager) {
 	e.POST(prefix+"/dice/config/mail_test", DiceMailTest)
 	e.GET(prefix+"/dice/log-gap/status", logGapFillStatusGet)
 	e.POST(prefix+"/dice/exec", DiceExec)
+	e.GET(prefix+"/dice/exec/split_options", DiceExecSplitOptions)
 	e.GET(prefix+"/dice/recentMessage", DiceRecentMessage)
 	e.GET(prefix+"/dice/cmdList", DiceAllCommand)
 
@@ -847,6 +907,8 @@ func Bind(e *echo.Echo, _myDice *dice.DiceManager) {
 	e.GET(prefix+"/js/list", jsList)
 	e.POST(prefix+"/js/delete", jsDelete)
 	e.GET(prefix+"/js/get_record", jsGetRecord)
+	e.POST(prefix+"/js/record/start", jsRecordStart)
+	e.POST(prefix+"/js/record/stop", jsRecordStop)
 	e.POST(prefix+"/js/shutdown", jsShutdown)
 	e.GET(prefix+"/js/status", jsStatus)
 	e.POST(prefix+"/js/enable", jsEnable)
