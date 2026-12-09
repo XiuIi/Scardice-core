@@ -194,7 +194,7 @@ func friendlyOfficialQQReconnectMessage(msg string) string {
 	if strings.Contains(msg, "正常续期") {
 		return strings.TrimSpace(msg)
 	}
-	return "QQ 官方要求 WebSocket 重连（正常续期），海豹会自动恢复。详情: " + strings.TrimSpace(msg)
+	return "QQ 官方要求 WebSocket 重连（正常续期），余烬会自动恢复。详情: " + strings.TrimSpace(msg)
 }
 
 func (d DummyLogger) Sync() error {
